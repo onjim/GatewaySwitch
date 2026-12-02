@@ -90,6 +90,10 @@ namespace YuanxinGateway
         private readonly System.Windows.Forms.Timer refreshTimer;
         private readonly NotifyIcon trayIcon;
         private readonly ContextMenuStrip trayMenu;
+        private readonly ToolStripMenuItem trayToggleMenuItem;
+        private Icon activeTrayIcon;
+        private Icon inactiveTrayIcon;
+        private bool? trayIconShowsActive;
         private readonly IGatewayOperations gatewayOperations;
         private readonly Action<string> showOperationError;
 
@@ -137,6 +141,9 @@ namespace YuanxinGateway
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool DestroyIcon(IntPtr hIcon);
+
         private const int WM_SETICON = 0x0080;
         private static readonly IntPtr IconSmall = new IntPtr(0);
         private static readonly IntPtr IconBig = new IntPtr(1);
@@ -176,12 +183,15 @@ namespace YuanxinGateway
             SuspendLayout();
 
             trayMenu = new ContextMenuStrip();
+            trayToggleMenuItem = new ToolStripMenuItem("启用旁路由", null, TrayToggleMenuItem_Click);
+            trayMenu.Items.Add(trayToggleMenuItem);
+            trayMenu.Items.Add(new ToolStripSeparator());
             trayMenu.Items.Add("显示主窗口", null, ShowMainWindowMenuItem_Click);
             trayMenu.Items.Add("退出", null, ExitMenuItem_Click);
 
             trayIcon = new NotifyIcon();
-            trayIcon.Text = "元信旁路由";
-            trayIcon.Icon = Icon;
+            trayIcon.Text = "元信旁路由 - 未启用";
+            trayIcon.Icon = inactiveTrayIcon ?? activeTrayIcon ?? Icon;
             trayIcon.Visible = true;
             trayIcon.ContextMenuStrip = trayMenu;
             trayIcon.DoubleClick += TrayIcon_DoubleClick;
@@ -548,6 +558,16 @@ namespace YuanxinGateway
             trayIcon.Visible = false;
             trayIcon.Dispose();
             trayMenu.Dispose();
+            if (inactiveTrayIcon != null)
+            {
+                inactiveTrayIcon.Dispose();
+                inactiveTrayIcon = null;
+            }
+            if (activeTrayIcon != null)
+            {
+                activeTrayIcon.Dispose();
+                activeTrayIcon = null;
+            }
             base.OnFormClosing(e);
         }
 
@@ -606,6 +626,7 @@ namespace YuanxinGateway
             routeStateLabel.Text = text;
             routeStateLabel.ForeColor = primaryColor;
             loadingTimer.Start();
+            UpdateTrayState();
         }
 
         private void StopLoading()
@@ -615,6 +636,7 @@ namespace YuanxinGateway
             testButton.Enabled = !isTesting;
             settingsButton.Enabled = !isRefreshing;
             loadingTimer.Stop();
+            UpdateTrayState();
         }
 
         private async void PowerButton_Click(object sender, EventArgs e)
@@ -1058,6 +1080,58 @@ namespace YuanxinGateway
                     (hasOriginalConfig ? alias + " 配置待恢复（点击电源恢复）" : alias + " 未启用旁路由");
                 routeStateLabel.ForeColor = mutedTextColor;
             }
+            UpdateTrayState();
+        }
+
+        private void UpdateTrayState()
+        {
+            if (trayIcon == null || isClosing || IsDisposed) return;
+
+            bool isActive = hasValidNetworkState && enabledByApp && !hasRouteDrift;
+            Icon desiredIcon = isActive ? (activeTrayIcon ?? Icon) : (inactiveTrayIcon ?? activeTrayIcon ?? Icon);
+            if (desiredIcon != null && (!trayIconShowsActive.HasValue || trayIconShowsActive.Value != isActive || !ReferenceEquals(trayIcon.Icon, desiredIcon)))
+            {
+                trayIcon.Icon = desiredIcon;
+                trayIconShowsActive = isActive;
+            }
+
+            string tip;
+            if (isProcessing)
+            {
+                tip = "元信旁路由 - 正在切换中...";
+            }
+            else if (hasValidNetworkState && hasRouteDrift)
+            {
+                tip = "元信旁路由 - 默认路由冲突";
+            }
+            else if (isActive)
+            {
+                tip = "元信旁路由 - 已启用";
+            }
+            else if (hasValidNetworkState && isWaitingNetworkStabilize)
+            {
+                tip = "元信旁路由 - 等待网络稳定...";
+            }
+            else if (hasValidNetworkState && hasOriginalConfig)
+            {
+                tip = "元信旁路由 - 配置待恢复";
+            }
+            else
+            {
+                tip = "元信旁路由 - 未启用";
+            }
+            if (trayIcon.Text != tip)
+            {
+                trayIcon.Text = tip;
+            }
+
+            if (trayToggleMenuItem != null)
+            {
+                trayToggleMenuItem.Enabled = !isProcessing && !isClosing && !exitFlowActive && !exitRequested;
+                trayToggleMenuItem.Text = isProcessing
+                    ? "正在切换中..."
+                    : (hasOriginalConfig ? "关闭旁路由（恢复原网络）" : "启用旁路由");
+            }
         }
 
         private void ApplyLatencyResult(LatencyResult result)
@@ -1188,23 +1262,64 @@ namespace YuanxinGateway
             }
         }
 
+        internal static Icon CreateGrayscaleIcon(Icon source)
+        {
+            if (source == null) return null;
+            using (Bitmap src = source.ToBitmap())
+            using (Bitmap gray = new Bitmap(src.Width, src.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            using (Graphics g = Graphics.FromImage(gray))
+            using (System.Drawing.Imaging.ImageAttributes attrs = new System.Drawing.Imaging.ImageAttributes())
+            {
+                System.Drawing.Imaging.ColorMatrix matrix = new System.Drawing.Imaging.ColorMatrix(new[]
+                {
+                    new float[] { 0.30f, 0.30f, 0.30f, 0f, 0f },
+                    new float[] { 0.59f, 0.59f, 0.59f, 0f, 0f },
+                    new float[] { 0.11f, 0.11f, 0.11f, 0f, 0f },
+                    new float[] { 0f,    0f,    0f,    0.85f, 0f },
+                    new float[] { 0f,    0f,    0f,    0f,    1f }
+                });
+                attrs.SetColorMatrix(matrix);
+                g.DrawImage(src, new Rectangle(0, 0, gray.Width, gray.Height),
+                    0, 0, src.Width, src.Height, GraphicsUnit.Pixel, attrs);
+
+                IntPtr hIcon = gray.GetHicon();
+                try
+                {
+                    using (Icon temp = Icon.FromHandle(hIcon))
+                    {
+                        return (Icon)temp.Clone();
+                    }
+                }
+                finally
+                {
+                    DestroyIcon(hIcon);
+                }
+            }
+        }
+
         private void TrySetAppIcon()
         {
             try
             {
-                Icon embeddedIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-                if (embeddedIcon != null)
+                if (activeTrayIcon == null)
                 {
-                    Icon = embeddedIcon;
-                    if (trayIcon != null)
+                    Icon embeddedIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                    if (embeddedIcon != null)
                     {
-                        trayIcon.Icon = embeddedIcon;
+                        activeTrayIcon = embeddedIcon;
+                        inactiveTrayIcon = CreateGrayscaleIcon(embeddedIcon);
                     }
+                }
+
+                if (activeTrayIcon != null)
+                {
+                    Icon = activeTrayIcon;
                     if (IsHandleCreated)
                     {
-                        SendMessage(Handle, WM_SETICON, IconSmall, embeddedIcon.Handle);
-                        SendMessage(Handle, WM_SETICON, IconBig, embeddedIcon.Handle);
+                        SendMessage(Handle, WM_SETICON, IconSmall, activeTrayIcon.Handle);
+                        SendMessage(Handle, WM_SETICON, IconBig, activeTrayIcon.Handle);
                     }
+                    UpdateTrayState();
                 }
             }
             catch
@@ -1233,6 +1348,11 @@ namespace YuanxinGateway
         public static void SignalExistingInstance()
         {
             PostMessage(HwndBroadcast, ShowExistingInstanceMessage, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        private async void TrayToggleMenuItem_Click(object sender, EventArgs e)
+        {
+            await ExecutePowerActionAsync();
         }
 
         private void TrayIcon_DoubleClick(object sender, EventArgs e)
@@ -3089,6 +3209,40 @@ namespace YuanxinGateway
             {
                 RepairFamilyRoutesNative(interfaceIndex, "::/0", AddressFamily.InterNetworkV6, targetGatewayIpv6);
             }
+
+            RepairMissingTargetDns(
+                GetInterfaceDnsAddresses(interfaceIndex),
+                targetGateway,
+                targetGatewayIpv6,
+                () => SetDnsServersNative(interfaceIndex, false, new List<string> { targetGateway }),
+                () => SetDnsServersNative(interfaceIndex, true, new List<string> { targetGatewayIpv6 }),
+                () => NativeNetwork.FlushDnsCache());
+        }
+
+        internal static bool RepairMissingTargetDns(List<string> currentDns, string targetGateway, string targetGatewayIpv6,
+            Action applyIpv4Dns, Action applyIpv6Dns, Action flushDns)
+        {
+            bool repaired = false;
+            List<string> observedDns = currentDns ?? new List<string>();
+            string target4 = NormalizeAddressText(targetGateway);
+            if (!string.IsNullOrEmpty(target4) && !ContainsAddress(observedDns, target4))
+            {
+                applyIpv4Dns();
+                repaired = true;
+            }
+
+            string target6 = NormalizeAddressText(targetGatewayIpv6);
+            if (!string.IsNullOrEmpty(target6) && !ContainsAddress(observedDns, target6))
+            {
+                applyIpv6Dns();
+                repaired = true;
+            }
+
+            if (repaired && flushDns != null)
+            {
+                flushDns();
+            }
+            return repaired;
         }
 
         private static void RepairFamilyRoutesNative(int interfaceIndex, string prefix, AddressFamily family, string target)

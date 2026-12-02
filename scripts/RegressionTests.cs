@@ -46,6 +46,8 @@ namespace YuanxinGateway
                         await SwitchBetweenRememberedWifisRestoresThenAutoEnables();
                         await SwitchToUnrememberedWifiRestoresWithoutAutoEnable();
                         await ConnectedNetworkUsesShorterDebounceAndShowsWaitingStatus();
+                        RouteRepairRestoresMissingIpv6AndIpv4Dns();
+                        await TrayIconReflectsActiveStateAndQuickToggleWorks();
                         Console.WriteLine("PASS: all gateway regression tests");
                     }
                     catch (Exception ex)
@@ -755,6 +757,73 @@ function Register-DnsClient {[CmdletBinding()]param()}
                 Assert(!Get<bool>(form, "isWaitingNetworkStabilize"), "Waiting flag stayed set after switch.");
             }
             Console.WriteLine("PASS: connected Wi-Fi uses 2.5s debounce, shows waiting status, and disconnect keeps 10s debounce");
+        }
+
+        private static void RouteRepairRestoresMissingIpv6AndIpv4Dns()
+        {
+            int ipv4Writes = 0;
+            int ipv6Writes = 0;
+            int flushes = 0;
+
+            bool repaired1 = GatewayManager.RepairMissingTargetDns(
+                new List<string> { "192.168.30.153", "fe80::1" },
+                "192.168.30.153",
+                "fe80::20c:29ff:fe2b:cd7d",
+                () => ipv4Writes++,
+                () => ipv6Writes++,
+                () => flushes++);
+            Assert(repaired1 && ipv4Writes == 0 && ipv6Writes == 1 && flushes == 1,
+                "Missing IPv6 DNS should be repaired and flushed without rewriting intact IPv4 DNS.");
+
+            bool repaired2 = GatewayManager.RepairMissingTargetDns(
+                new List<string> { "192.168.30.153", "fe80::20c:29ff:fe2b:cd7d" },
+                "192.168.30.153",
+                "fe80::20c:29ff:fe2b:cd7d",
+                () => ipv4Writes++,
+                () => ipv6Writes++,
+                () => flushes++);
+            Assert(!repaired2 && ipv4Writes == 0 && ipv6Writes == 1 && flushes == 1,
+                "Intact IPv4 and IPv6 DNS should not trigger redundant writes.");
+
+            Console.WriteLine("PASS: route repair restores missing IPv6/IPv4 target DNS and skips intact DNS");
+        }
+
+        private static async Task TrayIconReflectsActiveStateAndQuickToggleWorks()
+        {
+            FakeOperations operations = new FakeOperations
+            {
+                HasOriginal = false,
+                IsActive = false,
+                CanMaintain = false,
+                NeedsRestore = false,
+                AutoEnable = false,
+                Ssid = "Home-5G"
+            };
+            using (MainForm form = CreateForm(operations, message => { }))
+            {
+                NotifyIcon tray = Get<NotifyIcon>(form, "trayIcon");
+                ToolStripMenuItem toggleItem = Get<ToolStripMenuItem>(form, "trayToggleMenuItem");
+                System.Drawing.Icon activeIcon = Get<System.Drawing.Icon>(form, "activeTrayIcon");
+                System.Drawing.Icon inactiveIcon = Get<System.Drawing.Icon>(form, "inactiveTrayIcon");
+                Assert(activeIcon != null && inactiveIcon != null, "Tray icons were not initialized.");
+
+                await RefreshAndWait(form);
+                Assert(ReferenceEquals(tray.Icon, inactiveIcon), "Inactive state should show grayscale tray icon.");
+                Assert(tray.Text == "元信旁路由 - 未启用", "Inactive tray tooltip mismatch: " + tray.Text);
+                Assert(toggleItem.Text == "启用旁路由", "Inactive tray toggle label mismatch: " + toggleItem.Text);
+
+                await Within(form.ExecutePowerActionAsync());
+                Assert(operations.EnableCount == 1, "Tray quick toggle did not enable gateway.");
+                Assert(ReferenceEquals(tray.Icon, activeIcon), "Active state should show colored tray icon.");
+                Assert(tray.Text == "元信旁路由 - 已启用", "Active tray tooltip mismatch: " + tray.Text);
+                Assert(toggleItem.Text == "关闭旁路由（恢复原网络）", "Active tray toggle label mismatch: " + toggleItem.Text);
+
+                await Within(form.ExecutePowerActionAsync());
+                Assert(operations.RestoreCount == 1, "Second toggle did not restore original network.");
+                Assert(ReferenceEquals(tray.Icon, inactiveIcon), "Restored state did not switch tray icon back to grayscale.");
+                Assert(toggleItem.Text == "启用旁路由", "Restored tray toggle label did not reset.");
+            }
+            Console.WriteLine("PASS: tray icon switches between gray/color and quick toggle tracks state");
         }
 
         private sealed class FakeOperations : IGatewayOperations
