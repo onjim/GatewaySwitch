@@ -29,6 +29,7 @@ namespace YuanxinGateway
                         NativeStructLayoutMatchesWindowsSdk();
                         ParseSavedRoutesFiltersTargetAndHandlesSingleObject();
                         MetricFilterIgnoresHighMetricRaRoutes();
+                        EnableGuardIgnoresStaleBypassRoute();
                         VerifyAppliedFamilyIgnoresHighMetricRaRoutes();
                         NormalizeBackupRemovesTargetDns();
                         RouteRepairWaitsForStability();
@@ -41,6 +42,10 @@ namespace YuanxinGateway
                         await DriftIsRepairedWithoutEnable();
                         await HealthFailuresAreConsecutive();
                         await HealthFallbackStopsAutomaticEnable();
+                        RememberedProfilesSerializeMatchAndUpsert();
+                        await SwitchBetweenRememberedWifisRestoresThenAutoEnables();
+                        await SwitchToUnrememberedWifiRestoresWithoutAutoEnable();
+                        await ConnectedNetworkUsesShorterDebounceAndShowsWaitingStatus();
                         Console.WriteLine("PASS: all gateway regression tests");
                     }
                     catch (Exception ex)
@@ -279,6 +284,23 @@ function Register-DnsClient {[CmdletBinding()]param()}
             Assert(GatewayManager.HasCompetingDefaultRoute(routes, "192.168.30.153", "fe80::20c:29ff:fe2b:cd7d"),
                 "Equal-metric (0) competing route was not detected.");
             Console.WriteLine("PASS: metric-based drift filter ignores high-metric RA routes and catches metric 0 conflicts");
+        }
+
+        private static void EnableGuardIgnoresStaleBypassRoute()
+        {
+            List<RouteEntry> routes = new List<RouteEntry>
+            {
+                new RouteEntry { Family = System.Net.Sockets.AddressFamily.InterNetwork, DestinationPrefix = "0.0.0.0/0", NextHop = "192.168.30.1", Metric = 30 },
+                new RouteEntry { Family = System.Net.Sockets.AddressFamily.InterNetwork, DestinationPrefix = "0.0.0.0/0", NextHop = "192.168.30.153", Metric = 286 }
+            };
+            Assert(!GatewayManager.IsBypassInControl(routes, "192.168.30.153"),
+                "A stale bypass route that Windows is not using must not block enable.");
+
+            routes[0].Metric = 286;
+            routes[1].Metric = 0;
+            Assert(GatewayManager.IsBypassInControl(routes, "192.168.30.153"),
+                "Enable must still refuse when the bypass route is the route in control and no backup exists.");
+            Console.WriteLine("PASS: enable guard blocks only when the bypass route is the route in control");
         }
 
         private static void VerifyAppliedFamilyIgnoresHighMetricRaRoutes()
@@ -570,6 +592,171 @@ function Register-DnsClient {[CmdletBinding()]param()}
                 "Trailing slash escaped the closing quote.");
             Console.WriteLine("PASS: Windows parses scheduled action with spaces, Unicode and nested quotes correctly");
         }
+        private static void RememberedProfilesSerializeMatchAndUpsert()
+        {
+            List<RememberedNetworkProfile> profiles = new List<RememberedNetworkProfile>();
+            GatewayManager.UpsertRememberedProfile(profiles, new RememberedNetworkProfile
+            {
+                Ssid = "Home-5G",
+                InterfaceId = "{wlan-1}",
+                InterfaceAlias = "WLAN",
+                IsWifi = true,
+                GatewayIp = "192.168.30.153",
+                GatewayIpv6 = "fe80::153",
+                AutoEnable = true
+            });
+            GatewayManager.UpsertRememberedProfile(profiles, new RememberedNetworkProfile
+            {
+                Ssid = "Office-WiFi",
+                InterfaceId = "{wlan-1}",
+                InterfaceAlias = "WLAN",
+                IsWifi = true,
+                GatewayIp = "192.168.10.2",
+                GatewayIpv6 = "",
+                AutoEnable = true
+            });
+            // Updating an existing SSID keeps 1 SSID = 1 profile.
+            GatewayManager.UpsertRememberedProfile(profiles, new RememberedNetworkProfile
+            {
+                Ssid = "Home-5G",
+                InterfaceId = "{wlan-1}",
+                InterfaceAlias = "WLAN",
+                IsWifi = true,
+                GatewayIp = "192.168.30.200",
+                GatewayIpv6 = "fe80::200",
+                AutoEnable = false
+            });
+
+            string json = GatewayManager.SerializeRememberedProfiles(profiles);
+            List<RememberedNetworkProfile> roundTripped = GatewayManager.DeserializeRememberedProfiles(json);
+            Assert(roundTripped.Count == 2, "Expected 2 deduplicated profiles after round-trip.");
+
+            WifiConfig home = new WifiConfig { InterfaceId = "{wlan-1}", IsWifi = true, IsConnected = true, Ssid = "Home-5G" };
+            WifiConfig office = new WifiConfig { InterfaceId = "{wlan-1}", IsWifi = true, IsConnected = true, Ssid = "Office-WiFi" };
+            WifiConfig cafe = new WifiConfig { InterfaceId = "{wlan-1}", IsWifi = true, IsConnected = true, Ssid = "Cafe-WiFi" };
+
+            RememberedNetworkProfile homeMatch = GatewayManager.FindMatchingProfile(home, roundTripped);
+            RememberedNetworkProfile officeMatch = GatewayManager.FindMatchingProfile(office, roundTripped);
+            RememberedNetworkProfile cafeMatch = GatewayManager.FindMatchingProfile(cafe, roundTripped);
+
+            Assert(homeMatch != null && homeMatch.GatewayIp == "192.168.30.200" && !homeMatch.AutoEnable,
+                "Home-5G profile update did not persist.");
+            Assert(officeMatch != null && officeMatch.GatewayIp == "192.168.10.2" && officeMatch.AutoEnable,
+                "Office-WiFi profile did not match its own gateway.");
+            Assert(cafeMatch == null, "Unremembered Wi-Fi unexpectedly matched a profile.");
+
+            Assert(!GatewayManager.IsAutoEnableEligible(false, home, homeMatch, true, ""),
+                "Profile with AutoEnable=false should not be eligible.");
+            Assert(GatewayManager.IsAutoEnableEligible(false, office, officeMatch, true, ""),
+                "Remembered profile with AutoEnable=true should be eligible.");
+            Assert(!GatewayManager.IsAutoEnableEligible(false, cafe, cafeMatch, true, ""),
+                "Unremembered Wi-Fi should not auto-enable when remembered profiles exist.");
+            Console.WriteLine("PASS: remembered profiles map 1 SSID -> 1 config and gate auto-enable cleanly");
+        }
+
+        private static async Task SwitchBetweenRememberedWifisRestoresThenAutoEnables()
+        {
+            FakeOperations operations = new FakeOperations
+            {
+                HasOriginal = true,
+                IsActive = false,
+                CanMaintain = false,
+                NeedsRestore = true,
+                AutoEnable = true,
+                AutoEnableEligibleAfterRestore = true,
+                Ssid = "Office-WiFi",
+                GatewayIp = "192.168.30.153",
+                PostRestoreGatewayIp = "192.168.10.2"
+            };
+            using (MainForm form = CreateForm(operations, message => { }))
+            {
+                PrimeNetwork(form, operations);
+                Set(form, "lastSsid", "Home-5G");
+                Set(form, "userManuallyDisabled", true);
+                await RefreshAndWait(form);
+                Assert(operations.RestoreCount == 1, "Switching Wi-Fi did not restore old network backup.");
+                Assert(operations.EnableCount == 1, "Switching to remembered Wi-Fi did not auto-enable immediately after restore.");
+                Assert(operations.LastEnabledGateway == "192.168.10.2", "Auto-enable did not use the new SSID's gateway IP.");
+                Assert(!Get<bool>(form, "userManuallyDisabled"), "Switching SSID did not clear previous manual-disable state.");
+            }
+            Console.WriteLine("PASS: switching between remembered Wi-Fis restores old backup and seamlessly enables new SSID gateway");
+        }
+
+        private static async Task SwitchToUnrememberedWifiRestoresWithoutAutoEnable()
+        {
+            FakeOperations operations = new FakeOperations
+            {
+                HasOriginal = true,
+                IsActive = false,
+                CanMaintain = false,
+                NeedsRestore = true,
+                AutoEnable = true,
+                AutoEnableEligibleAfterRestore = false,
+                Ssid = "Cafe-WiFi",
+                GatewayIp = "192.168.30.153"
+            };
+            using (MainForm form = CreateForm(operations, message => { }))
+            {
+                Set(form, "lastSsid", "Home-5G");
+                PrimeNetwork(form, operations);
+                await RefreshAndWait(form);
+                Assert(operations.RestoreCount == 1, "Switching to unremembered Wi-Fi did not restore old backup.");
+                Assert(operations.EnableCount == 0, "Unremembered Wi-Fi unexpectedly triggered auto-enable.");
+            }
+            Console.WriteLine("PASS: switching to an unremembered Wi-Fi restores without auto-enabling");
+        }
+
+        private static async Task ConnectedNetworkUsesShorterDebounceAndShowsWaitingStatus()
+        {
+            NetworkSnapshot connected = new NetworkSnapshot
+            {
+                Network = new WifiConfig { IsConnected = true, IPv4Address = "192.168.10.50", Gateway = "192.168.10.1" }
+            };
+            NetworkSnapshot noIp = new NetworkSnapshot
+            {
+                Network = new WifiConfig { IsConnected = true, IPv4Address = null, Gateway = null }
+            };
+            NetworkSnapshot disconnected = new NetworkSnapshot
+            {
+                Network = new WifiConfig { IsConnected = false }
+            };
+            Assert(MainForm.GetNetworkDebounceSeconds(connected) == 2.5, "Connected network with IPv4+gateway should use 2.5s debounce.");
+            Assert(MainForm.GetNetworkDebounceSeconds(noIp) == 10.0, "Connected network without IP/gateway should keep 10s debounce.");
+            Assert(MainForm.GetNetworkDebounceSeconds(disconnected) == 10.0, "Disconnected network should keep 10s debounce.");
+
+            FakeOperations operations = new FakeOperations
+            {
+                HasOriginal = true,
+                IsActive = false,
+                CanMaintain = false,
+                NeedsRestore = true,
+                AutoEnable = true,
+                AutoEnableEligibleAfterRestore = true,
+                Ssid = "Office-WiFi",
+                IPv4Address = "192.168.10.50",
+                Gateway = "192.168.10.1",
+                GatewayIp = "192.168.30.153",
+                PostRestoreGatewayIp = "192.168.10.2"
+            };
+            using (MainForm form = CreateForm(operations, message => { }))
+            {
+                Set(form, "lastSsid", "Home-5G");
+                Set(form, "lastObservationAt", DateTime.UtcNow);
+                // First observation of the new network starts debounce and shows waiting status.
+                await RefreshAndWait(form);
+                Assert(operations.RestoreCount == 0, "First observation skipped debounce.");
+                Assert(Get<Label>(form, "routeStateLabel").Text.Contains("等待稳定后自动处理"),
+                    "Waiting status text was not shown during network switch debounce.");
+                // After 3 seconds (> 2.5s), connected network switches without waiting 10 seconds.
+                Set(form, "pendingSsidSince", DateTime.UtcNow.AddSeconds(-3));
+                await RefreshAndWait(form);
+                Assert(operations.RestoreCount == 1 && operations.EnableCount == 1,
+                    "Connected network did not switch after shortened 2.5s debounce.");
+                Assert(!Get<bool>(form, "isWaitingNetworkStabilize"), "Waiting flag stayed set after switch.");
+            }
+            Console.WriteLine("PASS: connected Wi-Fi uses 2.5s debounce, shows waiting status, and disconnect keeps 10s debounce");
+        }
+
         private sealed class FakeOperations : IGatewayOperations
         {
             public bool BlockFirstRead;
@@ -579,13 +766,19 @@ function Register-DnsClient {[CmdletBinding()]param()}
             public bool HasOriginal = true;
             public bool IsActive;
             public bool AutoEnable = true;
+            public bool AutoEnableEligibleAfterRestore;
             public bool NetworkKnown = true;
             public bool NeedsRestore = true;
             public bool CanMaintain;
             public bool Drift;
             public bool Healthy = true;
             public string Ssid = "test";
+            public string IPv4Address;
+            public string Gateway;
             public string ConfigSsid = "different-network";
+            public string GatewayIp = "192.168.3.187";
+            public string PostRestoreGatewayIp;
+            public string LastEnabledGateway;
             public int ReadCount;
             public int RestoreCount;
             public int EnableCount;
@@ -605,13 +798,25 @@ function Register-DnsClient {[CmdletBinding()]param()}
                     if (BlockFirstRead && !ReadGate.Wait(4000)) throw new TimeoutException("Read gate timed out.");
                 }
                 if (FailRead) throw new InvalidOperationException("test snapshot failure");
+                string activeGateway = !HasOriginal && !string.IsNullOrEmpty(PostRestoreGatewayIp)
+                    ? PostRestoreGatewayIp
+                    : GatewayIp;
                 return new NetworkSnapshot
                 {
-                    Network = new WifiConfig { InterfaceAlias = "WLAN", IsWifi = true, IsConnected = Ssid != null },
+                    Network = new WifiConfig
+                    {
+                        InterfaceAlias = "WLAN",
+                        IsWifi = true,
+                        IsConnected = Ssid != null,
+                        Ssid = Ssid,
+                        IPv4Address = IPv4Address,
+                        Gateway = Gateway
+                    },
                     Ssid = Ssid,
                     ConfigSsid = ConfigSsid,
                     AutoEnable = AutoEnable,
-                    GatewayIp = "192.168.3.187",
+                    AutoEnableEligible = !HasOriginal && AutoEnableEligibleAfterRestore,
+                    GatewayIp = activeGateway,
                     HasOriginal = HasOriginal,
                     IsActive = IsActive,
                     NetworkStateKnown = NetworkKnown,
@@ -622,7 +827,15 @@ function Register-DnsClient {[CmdletBinding()]param()}
                 };
             }
 
-            public void Enable(string targetGateway) { Interlocked.Increment(ref EnableCount); }
+            public void Enable(string targetGateway)
+            {
+                Interlocked.Increment(ref EnableCount);
+                LastEnabledGateway = targetGateway;
+                HasOriginal = true;
+                IsActive = true;
+                NeedsRestore = false;
+                CanMaintain = true;
+            }
 
             public void RepairTarget(string targetGateway)
             {

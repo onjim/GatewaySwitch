@@ -125,6 +125,8 @@ namespace YuanxinGateway
         private bool hasValidNetworkState;
         private bool hasRouteDrift;
         private WifiConfig observedNetwork;
+        private NetworkSnapshot latestSnapshot;
+        private bool isWaitingNetworkStabilize;
         private float dpiScale = 1F;
         private int progressDesignWidth;
         private readonly Button settingsButton;
@@ -627,6 +629,7 @@ namespace YuanxinGateway
             autoFailureCount = 0;
             nextAutoAttempt = DateTime.MinValue;
             gatewayHealthFailureCount = 0;
+            isWaitingNetworkStabilize = false;
             try
             {
                 StartLoading("正在核对网络状态");
@@ -635,6 +638,10 @@ namespace YuanxinGateway
                 if (!snapshot.HasOriginal && snapshot.IsActive)
                     throw new InvalidOperationException("检测到旁路由配置，但没有可用的原始备份。已停止修改，请先确认网络配置，避免覆盖恢复依据。");
                 userManuallyDisabled = snapshot.HasOriginal;
+                if (snapshot.HasOriginal && !string.IsNullOrEmpty(snapshot.Ssid))
+                {
+                    lastSsid = snapshot.Ssid;
+                }
                 await ChangeGatewayAsync(!snapshot.HasOriginal, snapshot.GatewayIp, false);
             }
             catch (Exception ex)
@@ -658,6 +665,7 @@ namespace YuanxinGateway
                 if (snapshot == null) throw new InvalidOperationException("未能读取网络状态，请重试。");
                 if (!isClosing && !IsDisposed)
                 {
+                    latestSnapshot = snapshot;
                     observedNetwork = snapshot.Network;
                     enabledByApp = snapshot.IsActive;
                     hasOriginalConfig = snapshot.HasOriginal;
@@ -812,6 +820,34 @@ namespace YuanxinGateway
             }
         }
 
+        internal static double GetNetworkDebounceSeconds(NetworkSnapshot snapshot)
+        {
+            if (snapshot != null && snapshot.Network != null && snapshot.Network.IsConnected &&
+                !string.IsNullOrEmpty(snapshot.Network.IPv4Address) &&
+                !string.IsNullOrEmpty(snapshot.Network.Gateway))
+            {
+                return 2.5;
+            }
+            return 10.0;
+        }
+
+        private bool HasPendingAutomaticTransition(NetworkSnapshot snapshot)
+        {
+            if (snapshot == null || autoFailureCount >= 5 || DateTime.UtcNow < nextAutoAttempt) return false;
+            if (hasOriginalConfig && snapshot.NeedsRestore) return true;
+            bool willResetManualDisable = !string.IsNullOrEmpty(snapshot.Ssid) && snapshot.Ssid != lastSsid && lastSsid != null;
+            bool effectiveManualDisable = userManuallyDisabled && !willResetManualDisable;
+            return !enabledByApp && !hasOriginalConfig && snapshot.AutoEnable &&
+                snapshot.AutoEnableEligible && !effectiveManualDisable;
+        }
+
+        private void SetWaitingNetworkStabilize(bool waiting)
+        {
+            if (isWaitingNetworkStabilize == waiting) return;
+            isWaitingNetworkStabilize = waiting;
+            if (!isClosing && !IsDisposed) UpdateRouteVisualState();
+        }
+
         private async void RefreshTimer_Tick(object sender, EventArgs e)
         {
             if (isProcessing || isRefreshing || isClosing || exitRequested) return;
@@ -837,6 +873,7 @@ namespace YuanxinGateway
                 {
                     pendingSsid = null;
                     gatewayHealthFailureCount = 0;
+                    SetWaitingNetworkStabilize(false);
                     return;
                 }
                 string networkKey = snapshot.NetworkKey;
@@ -845,9 +882,16 @@ namespace YuanxinGateway
                     pendingSsid = networkKey;
                     pendingSsidSince = DateTime.UtcNow;
                     gatewayHealthFailureCount = 0;
+                    SetWaitingNetworkStabilize(HasPendingAutomaticTransition(snapshot));
                     return;
                 }
-                if ((DateTime.UtcNow - pendingSsidSince).TotalSeconds < 10) return;
+                double debounceSeconds = GetNetworkDebounceSeconds(snapshot);
+                if ((DateTime.UtcNow - pendingSsidSince).TotalSeconds < debounceSeconds)
+                {
+                    SetWaitingNetworkStabilize(HasPendingAutomaticTransition(snapshot));
+                    return;
+                }
+                SetWaitingNetworkStabilize(false);
                 if (!string.IsNullOrEmpty(currentSsid) && currentSsid != lastSsid)
                 {
                     if (lastSsid != null) userManuallyDisabled = false;
@@ -870,6 +914,29 @@ namespace YuanxinGateway
                     automaticOperationStarted = true;
                     success = await ChangeGatewayAsync(false, snapshot.GatewayIp, true);
                     notification = "原网络已断开或变化，已清理原网卡的旁路由配置。";
+                    NetworkSnapshot postRestore = latestSnapshot;
+                    if (success && !isClosing && !IsDisposed && postRestore != null &&
+                        postRestore.NetworkStateKnown && !hasOriginalConfig && !enabledByApp &&
+                        postRestore.AutoEnable && postRestore.AutoEnableEligible && !userManuallyDisabled)
+                    {
+                        bool enabledOnNewNetwork = await ChangeGatewayAsync(true, postRestore.GatewayIp, true);
+                        if (enabledOnNewNetwork)
+                        {
+                            gatewayHealthFailureCount = 0;
+                            nextHealthCheck = DateTime.UtcNow.AddSeconds(30);
+                            string networkName = !string.IsNullOrEmpty(postRestore.Ssid)
+                                ? postRestore.Ssid
+                                : (postRestore.Network != null && !string.IsNullOrEmpty(postRestore.Network.InterfaceAlias)
+                                    ? postRestore.Network.InterfaceAlias
+                                    : "目标网络");
+                            notification = "已切换到 " + networkName + " 并自动启用旁路由。";
+                        }
+                        else
+                        {
+                            success = false;
+                            notification = null;
+                        }
+                    }
                 }
                 else if (hasOriginalConfig && snapshot.CanMaintain)
                 {
@@ -919,7 +986,12 @@ namespace YuanxinGateway
                     success = await ChangeGatewayAsync(true, snapshot.GatewayIp, true);
                     gatewayHealthFailureCount = 0;
                     nextHealthCheck = DateTime.UtcNow.AddSeconds(30);
-                    notification = "已自动启用旁路由。";
+                    string networkName = !string.IsNullOrEmpty(snapshot.Ssid)
+                        ? snapshot.Ssid
+                        : (snapshot.Network != null && !string.IsNullOrEmpty(snapshot.Network.InterfaceAlias)
+                            ? snapshot.Network.InterfaceAlias
+                            : "目标网络");
+                    notification = "已连接到 " + networkName + "，自动启用旁路由。";
                 }
                 if (success && !isClosing && !IsDisposed)
                 {
@@ -967,6 +1039,15 @@ namespace YuanxinGateway
                 powerButton.BackColor = primaryColor;
                 powerButton.ForeColor = Color.FromArgb(0, 46, 106);
                 routeStateLabel.Text = alias + " 已切到旁路由";
+                routeStateLabel.ForeColor = primaryColor;
+            }
+            else if (hasValidNetworkState && isWaitingNetworkStabilize)
+            {
+                powerButton.BackColor = Color.FromArgb(50, 53, 60);
+                powerButton.ForeColor = primaryColor;
+                routeStateLabel.Text = hasOriginalConfig
+                    ? alias + " 检测到网络切换，等待稳定后自动处理…"
+                    : alias + " 检测到已记住网络，等待稳定后自动启用…";
                 routeStateLabel.ForeColor = primaryColor;
             }
             else
@@ -1301,12 +1382,64 @@ namespace YuanxinGateway
         public bool IsConnected;
     }
 
+    [DataContract]
+    internal sealed class RememberedNetworkProfile
+    {
+        [DataMember(Order = 1)]
+        public string Ssid;
+
+        [DataMember(Order = 2)]
+        public string InterfaceId;
+
+        [DataMember(Order = 3)]
+        public string InterfaceAlias;
+
+        [DataMember(Order = 4)]
+        public bool IsWifi;
+
+        [DataMember(Order = 5)]
+        public string GatewayIp;
+
+        [DataMember(Order = 6)]
+        public string GatewayIpv6;
+
+        [DataMember(Order = 7)]
+        public bool AutoEnable = true;
+
+        public RememberedNetworkProfile Clone()
+        {
+            return new RememberedNetworkProfile
+            {
+                Ssid = Ssid ?? string.Empty,
+                InterfaceId = InterfaceId ?? string.Empty,
+                InterfaceAlias = InterfaceAlias ?? string.Empty,
+                IsWifi = IsWifi,
+                GatewayIp = GatewayIp ?? string.Empty,
+                GatewayIpv6 = GatewayIpv6 ?? string.Empty,
+                AutoEnable = AutoEnable
+            };
+        }
+
+        public override string ToString()
+        {
+            string networkLabel = IsWifi
+                ? (string.IsNullOrEmpty(Ssid) ? "无线网络" : "Wi-Fi: " + Ssid)
+                : ("有线: " + (!string.IsNullOrEmpty(InterfaceAlias) ? InterfaceAlias : InterfaceId));
+            string targetLabel = string.IsNullOrEmpty(GatewayIpv6)
+                ? GatewayIp
+                : GatewayIp + " + IPv6";
+            return networkLabel + "  →  " + targetLabel + (AutoEnable ? string.Empty : " [手动]");
+        }
+    }
+
     internal sealed class NetworkSnapshot
     {
         public WifiConfig Network;
         public string GatewayIp;
+        public string GatewayIpv6;
         public string Ssid;
         public string ConfigSsid;
+        public RememberedNetworkProfile MatchedProfile;
         public bool AutoEnable;
         public bool AutoEnableEligible;
         public bool IsActive;
@@ -1373,8 +1506,8 @@ namespace YuanxinGateway
 
     internal sealed class SettingsForm : Form
     {
-        private const int BaseWindowWidth = 380;
-        private const int BaseWindowHeight = 495;
+        private const int BaseWindowWidth = 420;
+        private const int BaseWindowHeight = 640;
         private const int ReferenceScreenWidth = 1920;
         private const int ReferenceScreenHeight = 1080;
 
@@ -1397,6 +1530,12 @@ namespace YuanxinGateway
         private readonly Label lblSsid;
         private readonly TextBox txtSsid;
         private readonly Button btnGetSsid;
+        private readonly Label lblProfiles;
+        private readonly ListBox profileListBox;
+        private readonly Button btnRememberProfile;
+        private readonly Button btnToggleProfileAuto;
+        private readonly Button btnDeleteProfile;
+        private readonly List<RememberedNetworkProfile> rememberedProfiles;
         private readonly CheckBox chkAutoEnable;
         private readonly CheckBox chkAutoStart;
         private readonly Button btnSave;
@@ -1417,6 +1556,12 @@ namespace YuanxinGateway
             Font = new Font("Microsoft YaHei UI", 9F);
             SuspendLayout();
 
+            rememberedProfiles = new List<RememberedNetworkProfile>();
+            foreach (RememberedNetworkProfile profile in GatewayManager.GetRememberedProfiles())
+            {
+                if (profile != null) rememberedProfiles.Add(profile.Clone());
+            }
+
             lblAdapter = new Label { Text = "目标网卡：", ForeColor = mutedTextColor };
             adapterSelector = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList,
                 BackColor = cardColor, ForeColor = textColor, FlatStyle = FlatStyle.Flat, DropDownWidth = 600 };
@@ -1432,28 +1577,50 @@ namespace YuanxinGateway
             adapterHint = new Label { Text = "切换网卡前，请先恢复已接管的网络。", ForeColor = mutedTextColor };
 
             lblIp = new Label { Text = "旁路由 IP 地址:", Location = new Point(25, 20), Size = new Size(200, 20), ForeColor = mutedTextColor };
-            txtIp = new TextBox { Text = GatewayManager.GetConfigGatewayIp(), Location = new Point(25, 42), Size = new Size(310, 25), BackColor = cardColor, ForeColor = textColor, BorderStyle = BorderStyle.FixedSingle };
+            txtIp = new TextBox { Text = GatewayManager.GetConfigGatewayIp(), Location = new Point(25, 42), Size = new Size(355, 25), BackColor = cardColor, ForeColor = textColor, BorderStyle = BorderStyle.FixedSingle };
 
             lblIpv6 = new Label { Text = "旁路由 IPv6 地址 (可选):", Location = new Point(25, 80), Size = new Size(200, 20), ForeColor = mutedTextColor };
-            txtIpv6 = new TextBox { Text = GatewayManager.GetConfigGatewayIpv6(), Location = new Point(25, 102), Size = new Size(310, 25), BackColor = cardColor, ForeColor = textColor, BorderStyle = BorderStyle.FixedSingle };
+            txtIpv6 = new TextBox { Text = GatewayManager.GetConfigGatewayIpv6(), Location = new Point(25, 102), Size = new Size(355, 25), BackColor = cardColor, ForeColor = textColor, BorderStyle = BorderStyle.FixedSingle };
 
-            lblSsid = new Label { Text = "绑定 Wi-Fi SSID（有线网卡留空）:", Location = new Point(25, 142), Size = new Size(280, 20), ForeColor = mutedTextColor };
-            txtSsid = new TextBox { Text = GatewayManager.GetConfigSsid(), Location = new Point(25, 164), Size = new Size(210, 25), BackColor = cardColor, ForeColor = textColor, BorderStyle = BorderStyle.FixedSingle };
+            lblSsid = new Label { Text = "Wi-Fi SSID（有线网卡留空）:", Location = new Point(25, 142), Size = new Size(280, 20), ForeColor = mutedTextColor };
+            txtSsid = new TextBox { Text = GatewayManager.GetConfigSsid(), Location = new Point(25, 164), Size = new Size(255, 25), BackColor = cardColor, ForeColor = textColor, BorderStyle = BorderStyle.FixedSingle };
             
-            btnGetSsid = new Button { Text = "获取当前", Location = new Point(245, 163), Size = new Size(90, 26), FlatStyle = FlatStyle.Flat, BackColor = cardColor, ForeColor = primaryColor };
+            btnGetSsid = new Button { Text = "获取当前", Location = new Point(290, 163), Size = new Size(90, 26), FlatStyle = FlatStyle.Flat, BackColor = cardColor, ForeColor = primaryColor };
             btnGetSsid.FlatAppearance.BorderColor = cardBorderColor;
             btnGetSsid.Click += BtnGetSsid_Click;
 
-            chkAutoEnable = new CheckBox { Text = "连接目标网卡时自动启用旁路由", Checked = GatewayManager.GetConfigAutoEnable(), Location = new Point(25, 205), Size = new Size(310, 25), ForeColor = textColor };
+            lblProfiles = new Label { Text = "已记住的网络（单 SSID 独立配置，启用成功自动记住）:", ForeColor = mutedTextColor };
+            profileListBox = new ListBox
+            {
+                BackColor = cardColor,
+                ForeColor = textColor,
+                BorderStyle = BorderStyle.FixedSingle,
+                IntegralHeight = false
+            };
+            profileListBox.SelectedIndexChanged += ProfileListBox_SelectedIndexChanged;
 
-            chkAutoStart = new CheckBox { Text = "开机自启动 (以最高权限静默启动)", Checked = GatewayManager.GetConfigAutoStart(), Location = new Point(25, 238), Size = new Size(310, 25), ForeColor = textColor };
+            btnRememberProfile = new Button { Text = "记住/更新", FlatStyle = FlatStyle.Flat, BackColor = cardColor, ForeColor = primaryColor };
+            btnRememberProfile.FlatAppearance.BorderColor = cardBorderColor;
+            btnRememberProfile.Click += BtnRememberProfile_Click;
 
-            btnSave = new Button { Text = "保存", Location = new Point(145, 290), Size = new Size(90, 35), FlatStyle = FlatStyle.Flat, BackColor = primaryColor, ForeColor = Color.FromArgb(0, 46, 106) };
+            btnToggleProfileAuto = new Button { Text = "切换自动启用", FlatStyle = FlatStyle.Flat, BackColor = cardColor, ForeColor = textColor };
+            btnToggleProfileAuto.FlatAppearance.BorderColor = cardBorderColor;
+            btnToggleProfileAuto.Click += BtnToggleProfileAuto_Click;
+
+            btnDeleteProfile = new Button { Text = "删除选中", FlatStyle = FlatStyle.Flat, BackColor = cardColor, ForeColor = mutedTextColor };
+            btnDeleteProfile.FlatAppearance.BorderColor = cardBorderColor;
+            btnDeleteProfile.Click += BtnDeleteProfile_Click;
+
+            chkAutoEnable = new CheckBox { Text = "连接已记住的网络时自动启用旁路由", Checked = GatewayManager.GetConfigAutoEnable(), Location = new Point(25, 205), Size = new Size(355, 25), ForeColor = textColor };
+
+            chkAutoStart = new CheckBox { Text = "开机自启动 (以最高权限静默启动)", Checked = GatewayManager.GetConfigAutoStart(), Location = new Point(25, 238), Size = new Size(355, 25), ForeColor = textColor };
+
+            btnSave = new Button { Text = "保存", Location = new Point(190, 542), Size = new Size(90, 35), FlatStyle = FlatStyle.Flat, BackColor = primaryColor, ForeColor = Color.FromArgb(0, 46, 106) };
             btnSave.FlatAppearance.BorderSize = 0;
             btnSave.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
             btnSave.Click += BtnSave_Click;
 
-            btnCancel = new Button { Text = "取消", Location = new Point(245, 290), Size = new Size(90, 35), FlatStyle = FlatStyle.Flat, BackColor = cardColor, ForeColor = mutedTextColor };
+            btnCancel = new Button { Text = "取消", Location = new Point(290, 542), Size = new Size(90, 35), FlatStyle = FlatStyle.Flat, BackColor = cardColor, ForeColor = mutedTextColor };
             btnCancel.FlatAppearance.BorderColor = cardBorderColor;
             btnCancel.Click += (s, e) => Close();
 
@@ -1468,12 +1635,18 @@ namespace YuanxinGateway
             Controls.Add(lblSsid);
             Controls.Add(txtSsid);
             Controls.Add(btnGetSsid);
+            Controls.Add(lblProfiles);
+            Controls.Add(profileListBox);
+            Controls.Add(btnRememberProfile);
+            Controls.Add(btnToggleProfileAuto);
+            Controls.Add(btnDeleteProfile);
             Controls.Add(chkAutoEnable);
             Controls.Add(chkAutoStart);
             Controls.Add(btnSave);
             Controls.Add(btnCancel);
             adapterSelector.SelectedIndexChanged += (sender, args) => UpdateAdapterControls();
             Shown += async (sender, args) => await LoadAdaptersAsync();
+            RefreshProfileList(-1);
             UpdateAdapterControls();
             ResumeLayout(false);
             ApplyDpiAwareLayout();
@@ -1505,61 +1678,81 @@ namespace YuanxinGateway
             Font = UiFont(12F, FontStyle.Regular);
 
             lblAdapter.Font = UiFont(12F, FontStyle.Regular);
-            lblAdapter.Location = ScalePoint(25, 16);
-            lblAdapter.Size = ScaleSize(310, 22);
+            lblAdapter.Location = ScalePoint(25, 14);
+            lblAdapter.Size = ScaleSize(355, 22);
             adapterSelector.Font = UiFont(12F, FontStyle.Regular);
-            adapterSelector.Location = ScalePoint(25, 40);
-            adapterSelector.Size = ScaleSize(210, 28);
+            adapterSelector.Location = ScalePoint(25, 38);
+            adapterSelector.Size = ScaleSize(255, 28);
             adapterSelector.DropDownWidth = ScaleInt(600);
             refreshAdaptersButton.Font = UiFont(12F, FontStyle.Regular);
-            refreshAdaptersButton.Location = ScalePoint(245, 39);
+            refreshAdaptersButton.Location = ScalePoint(290, 37);
             refreshAdaptersButton.Size = ScaleSize(90, 28);
             adapterHint.Font = UiFont(11F, FontStyle.Regular);
-            adapterHint.Location = ScalePoint(25, 73);
-            adapterHint.Size = ScaleSize(310, 30);
+            adapterHint.Location = ScalePoint(25, 70);
+            adapterHint.Size = ScaleSize(355, 24);
 
             lblIp.Font = UiFont(12F, FontStyle.Regular);
-            lblIp.Location = ScalePoint(25, 110);
-            lblIp.Size = ScaleSize(220, 22);
+            lblIp.Location = ScalePoint(25, 102);
+            lblIp.Size = ScaleSize(355, 22);
 
             txtIp.Font = UiFont(12F, FontStyle.Regular);
-            txtIp.Location = ScalePoint(25, 132);
-            txtIp.Size = ScaleSize(310, 26);
+            txtIp.Location = ScalePoint(25, 124);
+            txtIp.Size = ScaleSize(355, 26);
 
             lblIpv6.Font = UiFont(12F, FontStyle.Regular);
-            lblIpv6.Location = ScalePoint(25, 170);
-            lblIpv6.Size = ScaleSize(220, 22);
+            lblIpv6.Location = ScalePoint(25, 160);
+            lblIpv6.Size = ScaleSize(355, 22);
 
             txtIpv6.Font = UiFont(12F, FontStyle.Regular);
-            txtIpv6.Location = ScalePoint(25, 192);
-            txtIpv6.Size = ScaleSize(310, 26);
+            txtIpv6.Location = ScalePoint(25, 182);
+            txtIpv6.Size = ScaleSize(355, 26);
 
             lblSsid.Font = UiFont(12F, FontStyle.Regular);
-            lblSsid.Location = ScalePoint(25, 232);
-            lblSsid.Size = ScaleSize(280, 22);
+            lblSsid.Location = ScalePoint(25, 218);
+            lblSsid.Size = ScaleSize(355, 22);
 
             txtSsid.Font = UiFont(12F, FontStyle.Regular);
-            txtSsid.Location = ScalePoint(25, 254);
-            txtSsid.Size = ScaleSize(210, 26);
+            txtSsid.Location = ScalePoint(25, 240);
+            txtSsid.Size = ScaleSize(255, 26);
 
             btnGetSsid.Font = UiFont(12F, FontStyle.Regular);
-            btnGetSsid.Location = ScalePoint(245, 253);
+            btnGetSsid.Location = ScalePoint(290, 239);
             btnGetSsid.Size = ScaleSize(90, 28);
 
+            lblProfiles.Font = UiFont(11.5F, FontStyle.Regular);
+            lblProfiles.Location = ScalePoint(25, 278);
+            lblProfiles.Size = ScaleSize(355, 22);
+
+            profileListBox.Font = UiFont(11.5F, FontStyle.Regular);
+            profileListBox.Location = ScalePoint(25, 302);
+            profileListBox.Size = ScaleSize(355, 110);
+
+            btnRememberProfile.Font = UiFont(11.5F, FontStyle.Regular);
+            btnRememberProfile.Location = ScalePoint(25, 420);
+            btnRememberProfile.Size = ScaleSize(115, 28);
+
+            btnToggleProfileAuto.Font = UiFont(11.5F, FontStyle.Regular);
+            btnToggleProfileAuto.Location = ScalePoint(150, 420);
+            btnToggleProfileAuto.Size = ScaleSize(120, 28);
+
+            btnDeleteProfile.Font = UiFont(11.5F, FontStyle.Regular);
+            btnDeleteProfile.Location = ScalePoint(280, 420);
+            btnDeleteProfile.Size = ScaleSize(100, 28);
+
             chkAutoEnable.Font = UiFont(12F, FontStyle.Regular);
-            chkAutoEnable.Location = ScalePoint(25, 295);
-            chkAutoEnable.Size = ScaleSize(310, 28);
+            chkAutoEnable.Location = ScalePoint(25, 462);
+            chkAutoEnable.Size = ScaleSize(355, 28);
 
             chkAutoStart.Font = UiFont(12F, FontStyle.Regular);
-            chkAutoStart.Location = ScalePoint(25, 328);
-            chkAutoStart.Size = ScaleSize(310, 28);
+            chkAutoStart.Location = ScalePoint(25, 494);
+            chkAutoStart.Size = ScaleSize(355, 28);
 
             btnSave.Font = UiFont(12F, FontStyle.Bold);
-            btnSave.Location = ScalePoint(145, 380);
+            btnSave.Location = ScalePoint(190, 542);
             btnSave.Size = ScaleSize(90, 36);
 
             btnCancel.Font = UiFont(12F, FontStyle.Regular);
-            btnCancel.Location = ScalePoint(245, 380);
+            btnCancel.Location = ScalePoint(290, 542);
             btnCancel.Size = ScaleSize(90, 36);
 
             ResumeLayout(false);
@@ -1704,16 +1897,56 @@ namespace YuanxinGateway
             }
         }
 
-        private void BtnSave_Click(object sender, EventArgs e)
+        private void RefreshProfileList(int selectIndex)
         {
-            string ip = txtIp.Text.Trim();
-            if (string.IsNullOrEmpty(ip) || !System.Net.IPAddress.TryParse(ip, out var ipv4Addr) || ipv4Addr.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+            profileListBox.BeginUpdate();
+            profileListBox.Items.Clear();
+            foreach (RememberedNetworkProfile profile in rememberedProfiles)
+            {
+                profileListBox.Items.Add(profile);
+            }
+            if (selectIndex >= 0 && selectIndex < profileListBox.Items.Count)
+            {
+                profileListBox.SelectedIndex = selectIndex;
+            }
+            profileListBox.EndUpdate();
+            UpdateProfileButtons();
+        }
+
+        private void UpdateProfileButtons()
+        {
+            bool hasSelection = profileListBox.SelectedItem is RememberedNetworkProfile;
+            btnToggleProfileAuto.Enabled = hasSelection;
+            btnDeleteProfile.Enabled = hasSelection;
+        }
+
+        private void ProfileListBox_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            UpdateProfileButtons();
+            RememberedNetworkProfile selected = profileListBox.SelectedItem as RememberedNetworkProfile;
+            if (selected == null) return;
+            txtIp.Text = selected.GatewayIp ?? string.Empty;
+            txtIpv6.Text = selected.GatewayIpv6 ?? string.Empty;
+            if (selected.IsWifi)
+            {
+                txtSsid.Text = selected.Ssid ?? string.Empty;
+            }
+            else
+            {
+                txtSsid.Text = string.Empty;
+            }
+        }
+
+        private bool TryValidateGatewayInputs(out string ip, out string ipv6)
+        {
+            ip = txtIp.Text.Trim();
+            ipv6 = txtIpv6.Text.Trim();
+            if (string.IsNullOrEmpty(ip) || !IPAddress.TryParse(ip, out var ipv4Addr) || ipv4Addr.AddressFamily != AddressFamily.InterNetwork)
             {
                 MessageBox.Show(this, "请输入有效的旁路由 IPv4 地址！", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return;
+                return false;
             }
 
-            string ipv6 = txtIpv6.Text.Trim();
             if (!string.IsNullOrEmpty(ipv6))
             {
                 string normalizedIpv6;
@@ -1721,21 +1954,108 @@ namespace YuanxinGateway
                 if (!GatewayManager.TryNormalizeGatewayIpv6Input(ipv6, out normalizedIpv6, out ipv6Error))
                 {
                     MessageBox.Show(this, ipv6Error, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    return;
+                    return false;
                 }
                 ipv6 = normalizedIpv6;
             }
+
+            return true;
+        }
+
+        private bool UpsertInputIntoRememberedProfiles(string ip, string ipv6, AdapterChoice choice, string ssid, bool showMissingTargetTip)
+        {
+            bool explicitWired = choice != null && !string.IsNullOrEmpty(choice.Id) && !choice.IsWifi;
+            bool hasSsid = !explicitWired && !string.IsNullOrEmpty(ssid);
+            if (!hasSsid && !explicitWired)
+            {
+                if (showMissingTargetTip)
+                {
+                    MessageBox.Show(this, "请输入或获取 Wi-Fi SSID，或先选择指定有线网卡。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                return false;
+            }
+
+            bool existingAutoEnable = true;
+            foreach (RememberedNetworkProfile existing in rememberedProfiles)
+            {
+                if (hasSsid ? (existing.IsWifi && string.Equals(existing.Ssid, ssid, StringComparison.Ordinal))
+                            : (!existing.IsWifi && string.Equals(existing.InterfaceId, choice.Id, StringComparison.OrdinalIgnoreCase)))
+                {
+                    existingAutoEnable = existing.AutoEnable;
+                    break;
+                }
+            }
+
+            GatewayManager.UpsertRememberedProfile(rememberedProfiles, new RememberedNetworkProfile
+            {
+                Ssid = hasSsid ? ssid : string.Empty,
+                InterfaceId = choice == null ? string.Empty : (choice.Id ?? string.Empty),
+                InterfaceAlias = choice == null ? string.Empty : (choice.Name ?? string.Empty),
+                IsWifi = hasSsid,
+                GatewayIp = ip,
+                GatewayIpv6 = ipv6,
+                AutoEnable = existingAutoEnable
+            });
+            return true;
+        }
+
+        private void BtnRememberProfile_Click(object sender, EventArgs e)
+        {
+            string ip;
+            string ipv6;
+            if (!TryValidateGatewayInputs(out ip, out ipv6)) return;
+
+            AdapterChoice choice = adapterSelector.SelectedItem as AdapterChoice;
+            string ssid = choice != null && !string.IsNullOrEmpty(choice.Id) && !choice.IsWifi ? string.Empty : txtSsid.Text.Trim();
+            if (!UpsertInputIntoRememberedProfiles(ip, ipv6, choice, ssid, true)) return;
+
+            int selectIndex = rememberedProfiles.FindIndex(p =>
+                !string.IsNullOrEmpty(ssid)
+                    ? (p.IsWifi && string.Equals(p.Ssid, ssid, StringComparison.Ordinal))
+                    : (!p.IsWifi && choice != null && string.Equals(p.InterfaceId, choice.Id, StringComparison.OrdinalIgnoreCase)));
+            RefreshProfileList(selectIndex);
+        }
+
+        private void BtnToggleProfileAuto_Click(object sender, EventArgs e)
+        {
+            int index = profileListBox.SelectedIndex;
+            if (index < 0 || index >= rememberedProfiles.Count) return;
+            rememberedProfiles[index].AutoEnable = !rememberedProfiles[index].AutoEnable;
+            RefreshProfileList(index);
+        }
+
+        private void BtnDeleteProfile_Click(object sender, EventArgs e)
+        {
+            int index = profileListBox.SelectedIndex;
+            if (index < 0 || index >= rememberedProfiles.Count) return;
+            RememberedNetworkProfile removed = rememberedProfiles[index];
+            rememberedProfiles.RemoveAt(index);
+            if (removed.IsWifi && string.Equals(removed.Ssid, txtSsid.Text.Trim(), StringComparison.Ordinal))
+            {
+                txtSsid.Text = string.Empty;
+            }
+            int nextIndex = Math.Min(index, rememberedProfiles.Count - 1);
+            RefreshProfileList(nextIndex);
+        }
+
+        private void BtnSave_Click(object sender, EventArgs e)
+        {
+            string ip;
+            string ipv6;
+            if (!TryValidateGatewayInputs(out ip, out ipv6)) return;
 
             try
             {
                 AdapterChoice choice = adapterSelector.SelectedItem as AdapterChoice;
                 string interfaceId = choice == null ? string.Empty : choice.Id;
-                string ssid = choice != null && !choice.IsWifi ? string.Empty : txtSsid.Text.Trim();
+                string ssid = choice != null && !string.IsNullOrEmpty(choice.Id) && !choice.IsWifi ? string.Empty : txtSsid.Text.Trim();
+                UpsertInputIntoRememberedProfiles(ip, ipv6, choice, ssid, false);
                 GatewayManager.SaveSettings(ip, ipv6, ssid, chkAutoEnable.Checked, chkAutoStart.Checked, interfaceId);
+                GatewayManager.SaveRememberedProfiles(rememberedProfiles);
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, "设置开机自启动失败: " + ex.Message, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this, "保存设置失败: " + ex.Message, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
@@ -1877,6 +2197,256 @@ namespace YuanxinGateway
                 }
             }
             return "";
+        }
+
+        private const string RememberedProfilesValueName = "SavedNetworkProfiles";
+
+        public static bool HasSavedRememberedProfiles()
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RegistryPath, false))
+            {
+                return key != null && key.GetValue(RememberedProfilesValueName, null) != null;
+            }
+        }
+
+        public static List<RememberedNetworkProfile> GetRememberedProfiles()
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RegistryPath, false))
+            {
+                if (key != null)
+                {
+                    object raw = key.GetValue(RememberedProfilesValueName, null);
+                    if (raw != null)
+                    {
+                        return DeserializeRememberedProfiles(Convert.ToString(raw));
+                    }
+                }
+            }
+
+            List<RememberedNetworkProfile> migrated = new List<RememberedNetworkProfile>();
+            string legacySsid = GetConfigSsid();
+            if (!string.IsNullOrEmpty(legacySsid))
+            {
+                string legacyIp = GetConfigGatewayIp();
+                if (!string.IsNullOrEmpty(legacyIp))
+                {
+                    migrated.Add(new RememberedNetworkProfile
+                    {
+                        Ssid = legacySsid.Trim(),
+                        InterfaceId = GetConfigInterfaceId(),
+                        InterfaceAlias = string.Empty,
+                        IsWifi = true,
+                        GatewayIp = legacyIp.Trim(),
+                        GatewayIpv6 = GetNormalizedConfigGatewayIpv6(),
+                        AutoEnable = true
+                    });
+                }
+            }
+            return migrated;
+        }
+
+        public static void SaveRememberedProfiles(List<RememberedNetworkProfile> profiles)
+        {
+            List<RememberedNetworkProfile> normalized = NormalizeRememberedProfiles(profiles);
+            string json = SerializeRememberedProfiles(normalized);
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RegistryPath))
+            {
+                key.SetValue(RememberedProfilesValueName, json, RegistryValueKind.String);
+            }
+        }
+
+        internal static string SerializeRememberedProfiles(List<RememberedNetworkProfile> profiles)
+        {
+            List<RememberedNetworkProfile> list = NormalizeRememberedProfiles(profiles);
+            DataContractJsonSerializer serializer = new DataContractJsonSerializer(typeof(List<RememberedNetworkProfile>));
+            using (MemoryStream stream = new MemoryStream())
+            {
+                serializer.WriteObject(stream, list);
+                return Encoding.UTF8.GetString(stream.ToArray());
+            }
+        }
+
+        internal static List<RememberedNetworkProfile> DeserializeRememberedProfiles(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return new List<RememberedNetworkProfile>();
+            }
+            try
+            {
+                DataContractJsonSerializer serializer = new DataContractJsonSerializer(typeof(List<RememberedNetworkProfile>));
+                using (MemoryStream stream = new MemoryStream(Encoding.UTF8.GetBytes(json)))
+                {
+                    List<RememberedNetworkProfile> parsed = serializer.ReadObject(stream) as List<RememberedNetworkProfile>;
+                    return NormalizeRememberedProfiles(parsed);
+                }
+            }
+            catch (Exception ex)
+            {
+                DiagnosticLog.Write("DeserializeRememberedProfiles failed: " + ex.Message);
+                return new List<RememberedNetworkProfile>();
+            }
+        }
+
+        internal static List<RememberedNetworkProfile> NormalizeRememberedProfiles(List<RememberedNetworkProfile> profiles)
+        {
+            List<RememberedNetworkProfile> result = new List<RememberedNetworkProfile>();
+            if (profiles == null) return result;
+            foreach (RememberedNetworkProfile item in profiles)
+            {
+                if (item == null) continue;
+                UpsertRememberedProfile(result, item);
+            }
+            return result;
+        }
+
+        internal static bool UpsertRememberedProfile(List<RememberedNetworkProfile> profiles, RememberedNetworkProfile incoming)
+        {
+            if (profiles == null || incoming == null) return false;
+            string ssid = (incoming.Ssid ?? string.Empty).Trim();
+            string interfaceId = (incoming.InterfaceId ?? string.Empty).Trim();
+            string gatewayIp = (incoming.GatewayIp ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(gatewayIp)) return false;
+
+            bool isWifi = incoming.IsWifi || !string.IsNullOrEmpty(ssid);
+            if (isWifi && string.IsNullOrEmpty(ssid)) return false;
+            if (!isWifi && string.IsNullOrEmpty(interfaceId)) return false;
+
+            string normalizedIpv6 = string.Empty;
+            if (!string.IsNullOrWhiteSpace(incoming.GatewayIpv6))
+            {
+                string parsedIpv6;
+                string error;
+                if (TryNormalizeGatewayIpv6Input(incoming.GatewayIpv6, out parsedIpv6, out error))
+                {
+                    normalizedIpv6 = parsedIpv6;
+                }
+            }
+
+            RememberedNetworkProfile existing = null;
+            foreach (RememberedNetworkProfile candidate in profiles)
+            {
+                if (isWifi)
+                {
+                    if (candidate.IsWifi && string.Equals(candidate.Ssid, ssid, StringComparison.Ordinal))
+                    {
+                        existing = candidate;
+                        break;
+                    }
+                }
+                else
+                {
+                    if (!candidate.IsWifi && string.Equals(candidate.InterfaceId, interfaceId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        existing = candidate;
+                        break;
+                    }
+                }
+            }
+
+            if (existing != null)
+            {
+                existing.Ssid = isWifi ? ssid : string.Empty;
+                existing.IsWifi = isWifi;
+                if (!string.IsNullOrEmpty(interfaceId)) existing.InterfaceId = interfaceId;
+                if (!string.IsNullOrEmpty(incoming.InterfaceAlias)) existing.InterfaceAlias = incoming.InterfaceAlias.Trim();
+                existing.GatewayIp = gatewayIp;
+                existing.GatewayIpv6 = normalizedIpv6;
+                existing.AutoEnable = incoming.AutoEnable;
+                return false;
+            }
+
+            profiles.Add(new RememberedNetworkProfile
+            {
+                Ssid = isWifi ? ssid : string.Empty,
+                InterfaceId = interfaceId,
+                InterfaceAlias = (incoming.InterfaceAlias ?? string.Empty).Trim(),
+                IsWifi = isWifi,
+                GatewayIp = gatewayIp,
+                GatewayIpv6 = normalizedIpv6,
+                AutoEnable = incoming.AutoEnable
+            });
+            return true;
+        }
+
+        internal static RememberedNetworkProfile FindMatchingProfile(WifiConfig observed, List<RememberedNetworkProfile> profiles)
+        {
+            if (observed == null || profiles == null || profiles.Count == 0) return null;
+
+            if (observed.IsWifi)
+            {
+                if (string.IsNullOrEmpty(observed.Ssid)) return null;
+                RememberedNetworkProfile ssidFallback = null;
+                foreach (RememberedNetworkProfile profile in profiles)
+                {
+                    if (profile == null || !profile.IsWifi) continue;
+                    if (!string.Equals(profile.Ssid, observed.Ssid, StringComparison.Ordinal)) continue;
+                    if (!string.IsNullOrEmpty(profile.InterfaceId) &&
+                        string.Equals(profile.InterfaceId, observed.InterfaceId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return profile;
+                    }
+                    if (ssidFallback == null) ssidFallback = profile;
+                }
+                return ssidFallback;
+            }
+
+            if (string.IsNullOrEmpty(observed.InterfaceId)) return null;
+            foreach (RememberedNetworkProfile profile in profiles)
+            {
+                if (profile == null || profile.IsWifi) continue;
+                if (string.Equals(profile.InterfaceId, observed.InterfaceId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return profile;
+                }
+            }
+            return null;
+        }
+
+        internal static bool IsAutoEnableEligible(bool hasOriginal, WifiConfig observed,
+            RememberedNetworkProfile matchedProfile, bool hasSavedProfilesKey, string legacyConfigSsid)
+        {
+            if (hasOriginal || observed == null || !observed.IsConnected) return false;
+            if (observed.IsWifi && string.IsNullOrEmpty(observed.Ssid)) return false;
+            if (matchedProfile != null) return matchedProfile.AutoEnable;
+            return !hasSavedProfilesKey && string.IsNullOrEmpty(legacyConfigSsid);
+        }
+
+        public static void RememberNetwork(WifiConfig network, string gatewayIp, string gatewayIpv6)
+        {
+            if (network == null || string.IsNullOrWhiteSpace(gatewayIp)) return;
+            if (network.IsWifi && string.IsNullOrEmpty(network.Ssid)) return;
+            if (!network.IsWifi && string.IsNullOrEmpty(network.InterfaceId)) return;
+
+            List<RememberedNetworkProfile> profiles = GetRememberedProfiles();
+            RememberedNetworkProfile existing = FindMatchingProfile(network, profiles);
+            bool autoEnable = existing != null ? existing.AutoEnable : true;
+            UpsertRememberedProfile(profiles, new RememberedNetworkProfile
+            {
+                Ssid = network.IsWifi ? network.Ssid : string.Empty,
+                InterfaceId = network.InterfaceId ?? string.Empty,
+                InterfaceAlias = network.InterfaceAlias ?? string.Empty,
+                IsWifi = network.IsWifi,
+                GatewayIp = gatewayIp.Trim(),
+                GatewayIpv6 = gatewayIpv6 ?? string.Empty,
+                AutoEnable = autoEnable
+            });
+            SaveRememberedProfiles(profiles);
+        }
+
+        private static string NormalizeGatewayIpv6Value(string raw, bool throwOnInvalid)
+        {
+            string normalized;
+            string error;
+            if (!TryNormalizeGatewayIpv6Input(raw, out normalized, out error))
+            {
+                if (throwOnInvalid)
+                {
+                    throw new InvalidOperationException(error);
+                }
+                return string.Empty;
+            }
+            return normalized;
         }
 
         private static readonly string[] VirtualAdapterKeywords =
@@ -2207,7 +2777,6 @@ namespace YuanxinGateway
             WifiConfig current = string.IsNullOrEmpty(configuredInterfaceId)
                 ? GetCurrentNetworkConfig(ssid, interfaceId)
                 : GetCurrentNetworkConfig(ssid, interfaceId, configuredInterfaceId);
-            string targetGateway = GetConfigGatewayIp();
             bool hasOriginal = OriginalExists();
             OriginalConfig original = hasOriginal ? LoadOriginal() : null;
             WifiConfig managed = hasOriginal ? GetOriginalNetwork(original, ssid, interfaceId) : null;
@@ -2215,20 +2784,31 @@ namespace YuanxinGateway
             bool known = observed != null && (!observed.IsConnected ||
                 !observed.IsWifi || !string.IsNullOrEmpty(observed.Ssid));
             bool canMaintain = hasOriginal && known && managed.IsConnected && IsSameNetwork(original, managed);
+            List<RememberedNetworkProfile> profiles = GetRememberedProfiles();
+            bool hasSavedProfilesKey = HasSavedRememberedProfiles();
+            RememberedNetworkProfile matchedProfile = FindMatchingProfile(observed, profiles);
+            string defaultGateway = GetConfigGatewayIp();
+            string targetGateway = matchedProfile != null && !string.IsNullOrEmpty(matchedProfile.GatewayIp)
+                ? matchedProfile.GatewayIp
+                : defaultGateway;
+            string targetGateway6Raw = matchedProfile != null
+                ? (matchedProfile.GatewayIpv6 ?? string.Empty)
+                : GetConfigGatewayIpv6();
             string activeTarget = hasOriginal ? original.TargetGateway : targetGateway;
             string activeTarget6 = hasOriginal ? original.TargetGatewayIpv6 :
-                (observed != null && !observed.SupportsIpv6 ? string.Empty : GetNormalizedConfigGatewayIpv6());
+                (observed != null && !observed.SupportsIpv6 ? string.Empty : NormalizeGatewayIpv6Value(targetGateway6Raw, false));
             bool isActive = IsTargetActive(activeTarget, observed, activeTarget6);
+            string legacySsid = GetConfigSsid();
             return new NetworkSnapshot
             {
                 Ssid = ssid,
                 Network = observed,
                 GatewayIp = activeTarget,
-                ConfigSsid = GetConfigSsid(),
+                GatewayIpv6 = activeTarget6,
+                ConfigSsid = matchedProfile != null && matchedProfile.IsWifi ? matchedProfile.Ssid : legacySsid,
+                MatchedProfile = matchedProfile,
                 AutoEnable = GetConfigAutoEnable(),
-                AutoEnableEligible = !hasOriginal && observed != null && observed.IsConnected &&
-                    (string.IsNullOrEmpty(GetConfigSsid()) ||
-                     (observed.IsWifi && string.Equals(observed.Ssid, GetConfigSsid(), StringComparison.Ordinal))),
+                AutoEnableEligible = IsAutoEnableEligible(hasOriginal, observed, matchedProfile, hasSavedProfilesKey, legacySsid),
                 HasOriginal = hasOriginal,
                 IsActive = isActive,
                 NetworkStateKnown = known,
@@ -2398,12 +2978,10 @@ namespace YuanxinGateway
                 throw new InvalidOperationException("没有检测到已连接的网络适配器。");
             }
 
-            if (!current.IsWifi && !string.IsNullOrEmpty(GetConfigSsid()))
-            {
-                throw new InvalidOperationException("当前没有检测到已连接的 Wi-Fi，已阻止修改非 WLAN 网卡。");
-            }
-
-            string targetGatewayIpv6 = GetNormalizedConfigGatewayIpv6(true);
+            RememberedNetworkProfile matchedProfile = FindMatchingProfile(current, GetRememberedProfiles());
+            string targetGatewayIpv6 = matchedProfile != null && AddressesEqual(matchedProfile.GatewayIp, targetGateway)
+                ? NormalizeGatewayIpv6Value(matchedProfile.GatewayIpv6, true)
+                : GetNormalizedConfigGatewayIpv6(true);
             if (!string.IsNullOrEmpty(targetGatewayIpv6) && !current.SupportsIpv6)
             {
                 DiagnosticLog.Write("Adapter " + current.InterfaceAlias + " does not support IPv6; skipping IPv6 bypass gateway.");
@@ -2411,12 +2989,11 @@ namespace YuanxinGateway
             }
             if (OriginalExists()) throw new InvalidOperationException("存在尚未恢复的网络备份，请先恢复，不能覆盖原配置。");
             if (current.IsWifi && string.IsNullOrEmpty(current.Ssid)) throw new InvalidOperationException("无法确认当前 Wi-Fi，已停止修改网络。");
-            string configuredSsid = GetConfigSsid();
-            if (!string.IsNullOrEmpty(configuredSsid) && current.Ssid != configuredSsid)
-                throw new InvalidOperationException("当前 Wi-Fi 与指定网络不一致，已停止修改网络。");
             if (string.IsNullOrEmpty(current.Gateway)) throw new InvalidOperationException("当前网络没有 IPv4 默认网关，请先恢复正常网络连接。");
+            // Only the route Windows actually follows can hide the original gateway. A leftover
+            // bypass entry with a worse metric is safe to back up over: ParseSavedRoutes filters it.
             if (AddressesEqual(current.Gateway, targetGateway) ||
-                HasDefaultRoute(current.InterfaceIndex, "0.0.0.0/0", targetGateway))
+                IsBypassInControl(NativeNetwork.GetDefaultRoutes(current.InterfaceIndex), targetGateway))
                 throw new InvalidOperationException("当前已有目标旁路由默认路由，不能将旁路由配置再次备份为原网络。请先恢复原网络。");
             SaveOriginal(current, targetGateway, targetGatewayIpv6);
 
@@ -2427,6 +3004,14 @@ namespace YuanxinGateway
                 applyStarted = true;
                 ApplyEnableNative(current.InterfaceIndex, targetGateway, targetGatewayIpv6);
                 VerifyApplied(current.InterfaceIndex, targetGateway, targetGatewayIpv6);
+                try
+                {
+                    RememberNetwork(current, targetGateway, targetGatewayIpv6);
+                }
+                catch (Exception rememberError)
+                {
+                    DiagnosticLog.Write("RememberNetwork failed: " + rememberError.Message);
+                }
             }
             catch (Exception applyError)
             {
@@ -3220,6 +3805,11 @@ namespace YuanxinGateway
             if (IsFamilyDrifted(routes, AddressFamily.InterNetwork, targetGateway)) return true;
             if (!string.IsNullOrEmpty(targetGatewayIpv6) && IsFamilyDrifted(routes, AddressFamily.InterNetworkV6, targetGatewayIpv6)) return true;
             return false;
+        }
+
+        internal static bool IsBypassInControl(List<RouteEntry> routes, string targetGateway)
+        {
+            return !IsFamilyDrifted(routes, AddressFamily.InterNetwork, targetGateway);
         }
 
         private static bool IsFamilyDrifted(List<RouteEntry> routes, AddressFamily family, string target)
