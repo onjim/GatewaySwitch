@@ -4,28 +4,25 @@
 
 set -e
 
-CONFIG_DIR="$HOME/Library/Application Support/GatewaySwitch"
+CONFIG_DIR="${GATEWAY_SWITCH_CONFIG_DIR:-$HOME/Library/Application Support/GatewaySwitch}"
 CONFIG_FILE="$CONFIG_DIR/config.json"
-BACKUP_FILE="$CONFIG_DIR/backup.json"
 
-# Ensure config directory exists
 mkdir -p "$CONFIG_DIR"
 
-# Initialize default config if not exists
 init_config() {
     if [ ! -f "$CONFIG_FILE" ]; then
         cat > "$CONFIG_FILE" <<EOF
 {
-  "gateway_ipv4": "192.168.3.187",
+  "gateway_ipv4": "192.168.30.153",
   "gateway_ipv6": "",
   "ssid": "",
-  "auto_enable": true
+  "auto_enable": true,
+  "profiles": []
 }
 EOF
     fi
 }
 
-# Get config value
 get_config() {
     local key="$1"
     init_config
@@ -39,12 +36,13 @@ with open(os.environ["CONFIG_FILE"], "r", encoding="utf-8") as f:
 value = config.get(os.environ["CONFIG_KEY"], "")
 if isinstance(value, bool):
     print(str(value).lower())
+elif isinstance(value, (list, dict)):
+    print(json.dumps(value, ensure_ascii=False))
 else:
     print(value)
 PY
 }
 
-# Set config value
 set_config() {
     local key="$1"
     local value="${2-}"
@@ -66,83 +64,102 @@ with open(config_file, "r", encoding="utf-8") as f:
 config[key] = value
 
 with open(config_file, "w", encoding="utf-8") as f:
-    json.dump(config, f, indent=2)
+    json.dump(config, f, indent=2, ensure_ascii=False)
 PY
 }
 
-# Get active Wi-Fi service name
 get_wifi_service() {
-    # Simply return "Wi-Fi" if it exists in network services
-    networksetup -listnetworkserviceorder | grep -o "Wi-Fi" | head -1
+    local service
+    service=$(networksetup -listallnetworkservices 2>/dev/null | grep -E '^(Wi-Fi|AirPort)$' | head -1)
+    if [ -z "$service" ]; then
+        service=$(networksetup -listnetworkserviceorder 2>/dev/null | awk -F'[(,)]' '/Wi-Fi|AirPort/ {print $2; exit}' | xargs)
+    fi
+    echo "$service"
 }
 
-# Get active Wi-Fi interface device
 get_wifi_interface() {
-    # Get the device name (e.g., "en0")
-    networksetup -listallhardwareports | awk '/Wi-Fi|AirPort/{getline; print $2}'
+    networksetup -listallhardwareports 2>/dev/null | awk '/Wi-Fi|AirPort/{getline; print $2; exit}'
 }
 
-# Get current SSID
 get_current_ssid() {
-    local interface=$(get_wifi_interface)
+    local interface
+    interface=$(get_wifi_interface)
     if [ -z "$interface" ]; then
         echo ""
         return
     fi
 
-    # Try multiple methods to get SSID
-    # Method 1: airport command (older macOS)
-    local ssid=$(/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport -I 2>/dev/null | awk '/ SSID/ {print $2}')
+    local ssid=""
+    # Method 1: ipconfig getsummary (fast and works on macOS Sonoma/Sequoia)
+    if command -v ipconfig >/dev/null 2>&1; then
+        ssid=$(ipconfig getsummary "$interface" 2>/dev/null | awk -F' : ' '/^[[:space:]]*SSID : / {print $2; exit}')
+    fi
 
-    # Method 2: networksetup command
+    # Method 2: airport command (older macOS)
+    if [ -z "$ssid" ] && [ -x /System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport ]; then
+        ssid=$(/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport -I 2>/dev/null | awk -F': ' '/ SSID/ {print $2; exit}')
+    fi
+
+    # Method 3: networksetup command
     if [ -z "$ssid" ]; then
         ssid=$(networksetup -getairportnetwork "$interface" 2>/dev/null | sed 's/Current Wi-Fi Network: //')
     fi
 
-    # Method 3: system_profiler (slowest but most reliable)
-    if [ -z "$ssid" ] || [ "$ssid" = "You are not associated with an AirPort network." ]; then
-        ssid=$(system_profiler SPAirPortDataType 2>/dev/null | awk -F': ' '/Current Network/ {getline; print $2}' | xargs)
+    # Method 4: system_profiler fallback
+    if [ -z "$ssid" ] || [[ "$ssid" == *"not associated"* ]]; then
+        ssid=$(system_profiler SPAirPortDataType 2>/dev/null | awk -F': ' '/Current Network/ {getline; print $1; exit}' | sed 's/:$//' | xargs)
     fi
 
-    # Clean up error messages
-    if [[ "$ssid" == *"not associated"* ]] || [[ "$ssid" == *"off"* ]]; then
+    if [[ "$ssid" == *"not associated"* ]] || [[ "$ssid" == *"off"* ]] || [[ "$ssid" == "<redacted>" ]]; then
         echo ""
     else
         echo "$ssid"
     fi
 }
 
-# Get current gateway
+get_current_ip() {
+    local service="$1"
+    local device="$2"
+    local ip
+    ip=$(networksetup -getinfo "$service" 2>/dev/null | awk '/^IP address:/ {print $3}')
+    if [ -z "$ip" ] || [ "$ip" = "none" ]; then
+        ip=$(ifconfig "$device" 2>/dev/null | awk '/inet / {print $2; exit}')
+    fi
+    if [ "$ip" = "none" ]; then
+        ip=""
+    fi
+    echo "$ip"
+}
+
 get_current_gateway() {
     local service="$1"
-    networksetup -getinfo "$service" | awk '/^Router:/ {print $2}'
+    local gw
+    gw=$(networksetup -getinfo "$service" 2>/dev/null | awk '/^Router:/ {print $2}')
+    if [ "$gw" = "none" ]; then
+        gw=""
+    fi
+    echo "$gw"
 }
 
-# Get current DNS servers
 get_current_dns() {
     local service="$1"
-    networksetup -getdnsservers "$service" | grep -v "There aren't any DNS Servers" | tr '\n' ',' | sed 's/,$//'
+    networksetup -getdnsservers "$service" 2>/dev/null | grep -v "There aren't any DNS Servers" | tr '\n' ',' | sed 's/,$//'
 }
 
-# Check if using DHCP for DNS
-is_dns_dhcp() {
-    local service="$1"
-    local dns=$(networksetup -getdnsservers "$service")
-    [[ "$dns" == *"aren't any DNS Servers"* ]] && echo "true" || echo "false"
-}
-
-# Check if gateway is active
 is_gateway_active() {
-    local target_gateway="$1"
-    local service=$(get_wifi_service)
+    local target_gateway="${1:-$(get_config gateway_ipv4)}"
+    local service
+    service=$(get_wifi_service)
 
-    if [ -z "$service" ]; then
+    if [ -z "$service" ] || [ -z "$target_gateway" ]; then
         echo "false"
         return
     fi
 
-    local current_gateway=$(get_current_gateway "$service")
-    local current_dns=$(get_current_dns "$service")
+    local current_gateway
+    local current_dns
+    current_gateway=$(get_current_gateway "$service")
+    current_dns=$(get_current_dns "$service")
 
     if [ "$current_gateway" = "$target_gateway" ] && [[ "$current_dns" == *"$target_gateway"* ]]; then
         echo "true"
@@ -151,56 +168,96 @@ is_gateway_active() {
     fi
 }
 
-# Enable gateway
+print_status_json() {
+    local service device ssid ip gw dns
+    service=$(get_wifi_service)
+    device=$(get_wifi_interface)
+    ssid=$(get_current_ssid)
+    ip=""
+    gw=""
+    dns=""
+    if [ -n "$service" ]; then
+        ip=$(get_current_ip "$service" "$device")
+        gw=$(get_current_gateway "$service")
+        dns=$(get_current_dns "$service")
+    fi
+    STATUS_SERVICE="$service" STATUS_DEVICE="$device" STATUS_SSID="$ssid" \
+    STATUS_IP="$ip" STATUS_GW="$gw" STATUS_DNS="$dns" python3 <<'PY'
+import json
+import os
+
+dns_raw = os.environ.get("STATUS_DNS", "").strip()
+dns_list = [d.strip() for d in dns_raw.split(",") if d.strip()]
+print(json.dumps({
+    "service": os.environ.get("STATUS_SERVICE", ""),
+    "device": os.environ.get("STATUS_DEVICE", ""),
+    "ssid": os.environ.get("STATUS_SSID", ""),
+    "ip": os.environ.get("STATUS_IP", ""),
+    "gateway": os.environ.get("STATUS_GW", ""),
+    "dns": dns_list,
+}, ensure_ascii=False))
+PY
+}
+
 enable_gateway() {
-    local target_gateway=$(get_config "gateway_ipv4")
-    local target_gateway_ipv6=$(get_config "gateway_ipv6")
-    local service=$(get_wifi_service)
-    local device=$(get_wifi_interface)
+    local target_gateway="${1:-$(get_config gateway_ipv4)}"
+    local target_gateway_ipv6="${2-}"
+    if [ -z "$1" ]; then
+        target_gateway_ipv6=$(get_config "gateway_ipv6")
+    fi
+
+    local service device
+    service=$(get_wifi_service)
+    device=$(get_wifi_interface)
 
     if [ -z "$service" ]; then
-        echo "ERROR: No Wi-Fi service found"
+        echo "ERROR: 未找到 Wi-Fi 网络服务"
         exit 1
     fi
 
-    # Capture the current automatic addresses before switching anything to manual.
-    local current_ip=$(networksetup -getinfo "$service" | awk '/^IP address:/ {print $3}')
-    local subnet_mask=$(networksetup -getinfo "$service" | awk '/^Subnet mask:/ {print $3}')
-    local current_ipv6=""
-
-    if [ -n "$target_gateway_ipv6" ]; then
-        current_ipv6=$(ifconfig "$device" | awk '/inet6 / && $2 !~ /^fe80:/ && $2 !~ /^fc/ && $2 !~ /^fd/ {print $2; exit}')
+    if [ -z "$target_gateway" ]; then
+        echo "ERROR: 未配置旁路由 IPv4 地址"
+        exit 1
     fi
 
-    # Fallback to ifconfig if networksetup fails
+    local current_ip subnet_mask current_ipv6
+    current_ip=$(networksetup -getinfo "$service" | awk '/^IP address:/ {print $3}')
+    subnet_mask=$(networksetup -getinfo "$service" | awk '/^Subnet mask:/ {print $3}')
+    current_ipv6=""
+
+    if [ -n "$target_gateway_ipv6" ]; then
+        current_ipv6=$(ifconfig "$device" 2>/dev/null | awk '/inet6 / && $2 !~ /^fe80:/ && $2 !~ /^fc/ && $2 !~ /^fd/ {print $2; exit}')
+    fi
+
     if [ -z "$current_ip" ] || [ "$current_ip" = "none" ]; then
-        current_ip=$(ifconfig "$device" | awk '/inet / {print $2}')
-        subnet_mask=$(ifconfig "$device" | awk '/inet / {print $4}' | sed 's/0x//')
+        current_ip=$(ifconfig "$device" 2>/dev/null | awk '/inet / {print $2; exit}')
+        subnet_mask=$(ifconfig "$device" 2>/dev/null | awk '/inet / {print $4; exit}' | sed 's/0x//')
         if [ -n "$subnet_mask" ]; then
             subnet_mask=$(python3 -c "import socket,struct;print(socket.inet_ntoa(struct.pack('>I', int('$subnet_mask', 16))))")
         fi
     fi
 
     if [ -z "$current_ip" ] || [ "$current_ip" = "none" ]; then
-        echo "ERROR: No IP address assigned"
+        echo "ERROR: 当前网络尚未获取到 IPv4 地址"
         exit 1
     fi
 
-    # Set manual IPv4 with new gateway
+    if [ -z "$subnet_mask" ] || [ "$subnet_mask" = "none" ]; then
+        subnet_mask="255.255.255.0"
+    fi
+
     echo "Setting IPv4: $current_ip/$subnet_mask, gateway: $target_gateway"
     networksetup -setmanual "$service" "$current_ip" "$subnet_mask" "$target_gateway"
 
-    # Set IPv6 if configured
     if [ -n "$target_gateway_ipv6" ]; then
         if [ -n "$current_ipv6" ]; then
             echo "Setting IPv6: $current_ipv6/64, gateway: $target_gateway_ipv6"
             networksetup -setv6manual "$service" "$current_ipv6" 64 "$target_gateway_ipv6"
         else
-            echo "WARNING: No IPv6 address found, skipping IPv6 configuration"
+            echo "WARNING: No global IPv6 address found, skipping IPv6 route"
         fi
     fi
 
-    # Set DNS servers
     echo "Setting DNS servers..."
     if [ -n "$target_gateway_ipv6" ]; then
         networksetup -setdnsservers "$service" "$target_gateway" "$target_gateway_ipv6"
@@ -208,57 +265,69 @@ enable_gateway() {
         networksetup -setdnsservers "$service" "$target_gateway"
     fi
 
-    # Flush DNS cache
-    sudo dscacheutil -flushcache
-    sudo killall -HUP mDNSResponder 2>/dev/null || true
+    dscacheutil -flushcache 2>/dev/null || true
+    killall -HUP mDNSResponder 2>/dev/null || true
 
     echo "Gateway enabled successfully"
 }
 
-# Restore to DHCP/Automatic configuration
 restore_gateway() {
-    local service=$(get_wifi_service)
+    local service
+    service=$(get_wifi_service)
 
     if [ -z "$service" ]; then
-        echo "ERROR: No Wi-Fi service found"
+        echo "ERROR: 未找到 Wi-Fi 网络服务"
         exit 1
     fi
 
     echo "Restoring to automatic configuration..."
-
-    # Restore IPv4 to DHCP
-    echo "Setting IPv4 to DHCP..."
     networksetup -setdhcp "$service"
-
-    # Restore IPv6 to Automatic
-    echo "Setting IPv6 to Automatic..."
     networksetup -setv6automatic "$service"
-
-    # Clear DNS (will follow DHCP)
-    echo "Clearing DNS servers..."
     networksetup -setdnsservers "$service" "Empty"
 
-    # Flush DNS cache
-    sudo dscacheutil -flushcache
-    sudo killall -HUP mDNSResponder 2>/dev/null || true
+    dscacheutil -flushcache 2>/dev/null || true
+    killall -HUP mDNSResponder 2>/dev/null || true
 
     echo "Gateway restored successfully"
 }
 
-# Test latency to chatgpt.com
-test_latency() {
-    local start=$(python3 -c 'import time; print(int(time.time() * 1000))')
+switch_gateway() {
+    local target_gateway="$1"
+    local target_gateway_ipv6="${2-}"
 
-    if timeout 6 bash -c "cat < /dev/null > /dev/tcp/chatgpt.com/443" 2>/dev/null; then
-        local end=$(python3 -c 'import time; print(int(time.time() * 1000))')
-        local elapsed=$((end - start))
-        echo "$elapsed"
-    else
-        echo "-1"
-    fi
+    restore_gateway
+
+    local service device ip
+    service=$(get_wifi_service)
+    device=$(get_wifi_interface)
+
+    # Wait briefly for DHCP to assign the new network's IP address before applying manual gateway.
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        sleep 0.5
+        ip=$(get_current_ip "$service" "$device")
+        if [ -n "$ip" ]; then
+            break
+        fi
+    done
+
+    enable_gateway "$target_gateway" "$target_gateway_ipv6"
 }
 
-# Main command dispatcher
+test_latency() {
+    python3 <<'PY'
+import socket
+import time
+
+start = time.monotonic()
+try:
+    with socket.create_connection(("chatgpt.com", 443), timeout=6):
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+        print(elapsed_ms)
+except Exception:
+    print(-1)
+PY
+}
+
 case "$1" in
     init)
         init_config
@@ -272,11 +341,17 @@ case "$1" in
     get-ssid)
         get_current_ssid
         ;;
+    status)
+        print_status_json
+        ;;
     is-active)
-        is_gateway_active "$(get_config gateway_ipv4)"
+        is_gateway_active "$2"
         ;;
     enable)
-        enable_gateway
+        enable_gateway "$2" "$3"
+        ;;
+    switch)
+        switch_gateway "$2" "$3"
         ;;
     restore)
         restore_gateway
@@ -285,7 +360,7 @@ case "$1" in
         test_latency
         ;;
     *)
-        echo "Usage: $0 {init|get-config|set-config|get-ssid|is-active|enable|restore|test-latency}"
+        echo "Usage: $0 {init|get-config|set-config|get-ssid|status|is-active|enable|switch|restore|test-latency}"
         exit 1
         ;;
 esac
