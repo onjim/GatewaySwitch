@@ -1,8 +1,12 @@
 import Cocoa
+import CoreImage
 import CoreWLAN
 import Foundation
 import SwiftUI
 import UserNotifications
+
+private let defaultGatewayIpv4 = "192.168.30.153"
+private let defaultGatewayIpv6 = "fe80::20c:29ff:fe2b:cd7d"
 
 // MARK: - Models & Persistent Config
 
@@ -43,8 +47,8 @@ struct AppConfig: Codable {
     }
 
     init(
-        gatewayIpv4: String = "192.168.30.153",
-        gatewayIpv6: String = "",
+        gatewayIpv4: String = defaultGatewayIpv4,
+        gatewayIpv6: String = defaultGatewayIpv6,
         ssid: String = "",
         autoEnable: Bool = true,
         profiles: [RememberedNetworkProfile] = []
@@ -58,8 +62,8 @@ struct AppConfig: Codable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        gatewayIpv4 = (try? c.decode(String.self, forKey: .gatewayIpv4)) ?? "192.168.30.153"
-        gatewayIpv6 = (try? c.decode(String.self, forKey: .gatewayIpv6)) ?? ""
+        gatewayIpv4 = (try? c.decode(String.self, forKey: .gatewayIpv4)) ?? defaultGatewayIpv4
+        gatewayIpv6 = (try? c.decode(String.self, forKey: .gatewayIpv6)) ?? defaultGatewayIpv6
         ssid = (try? c.decode(String.self, forKey: .ssid)) ?? ""
         autoEnable = (try? c.decode(Bool.self, forKey: .autoEnable)) ?? true
         profiles = (try? c.decode([RememberedNetworkProfile].self, forKey: .profiles)) ?? []
@@ -157,8 +161,8 @@ final class GatewayAppState: ObservableObject {
     @Published var currentSsid: String = ""
     @Published var currentIp: String = ""
     @Published var currentGateway: String = ""
-    @Published var targetGatewayIpv4: String = "192.168.30.153"
-    @Published var targetGatewayIpv6: String = ""
+    @Published var targetGatewayIpv4: String = defaultGatewayIpv4
+    @Published var targetGatewayIpv6: String = defaultGatewayIpv6
     @Published var matchedProfile: RememberedNetworkProfile?
     @Published var rememberedCount: Int = 0
     @Published var statusDetail: String = "正在检测网络状态..."
@@ -785,40 +789,63 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func loadAppLogoImage() -> NSImage? {
+        if let icnsPath = Bundle.main.path(forResource: "app", ofType: "icns"),
+           let image = NSImage(contentsOfFile: icnsPath) {
+            return image
+        }
+        if let appIcon = NSApp.applicationIconImage {
+            return appIcon
+        }
+        return nil
+    }
+
+    private func createGrayscaleImage(from source: NSImage, pixelSize: Int = 64) -> NSImage? {
+        var rect = NSRect(x: 0, y: 0, width: pixelSize, height: pixelSize)
+        guard let cgImage = source.cgImage(forProposedRect: &rect, context: nil, hints: nil) else {
+            return nil
+        }
+        let ciImage = CIImage(cgImage: cgImage)
+        guard let filter = CIFilter(name: "CIColorControls") else { return nil }
+        filter.setValue(ciImage, forKey: kCIInputImageKey)
+        filter.setValue(0.0, forKey: kCIInputSaturationKey)
+        guard let output = filter.outputImage else { return nil }
+        let context = CIContext(options: nil)
+        guard let grayCG = context.createCGImage(output, from: output.extent) else { return nil }
+        return NSImage(cgImage: grayCG, size: NSSize(width: 18, height: 18))
+    }
+
     private func makeStatusBarIcon(active: Bool) -> NSImage {
         let size = NSSize(width: 18, height: 18)
-        if !active {
-            if let symbol = NSImage(systemSymbolName: "network", accessibilityDescription: "元信旁路由 - 未启用") {
-                let gray = symbol.copy() as! NSImage
-                gray.size = size
-                gray.isTemplate = true
-                return gray
+
+        if let logo = loadAppLogoImage() {
+            if active {
+                let colored = NSImage(size: size, flipped: false) { rect in
+                    NSGraphicsContext.current?.imageInterpolation = .high
+                    logo.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
+                    return true
+                }
+                colored.isTemplate = false
+                return colored
+            } else if let grayLogo = createGrayscaleImage(from: logo) {
+                let muted = NSImage(size: size, flipped: false) { rect in
+                    NSGraphicsContext.current?.imageInterpolation = .high
+                    grayLogo.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 0.78)
+                    return true
+                }
+                muted.isTemplate = false
+                return muted
             }
         }
 
-        let image = NSImage(size: size)
-        image.lockFocus()
-
-        let circleRect = NSRect(x: 1, y: 1, width: 16, height: 16)
-        let bgColor = active
-            ? NSColor(red: 0.24, green: 0.56, blue: 0.98, alpha: 1.0)
-            : NSColor(white: 0.55, alpha: 0.9)
-        bgColor.setFill()
-        NSBezierPath(ovalIn: circleRect).fill()
-
+        // Fallback to SF Symbol if app icon is unavailable in unbundled dev runs.
         if let symbol = NSImage(systemSymbolName: "network", accessibilityDescription: "元信旁路由") {
-            let tinted = NSImage(size: NSSize(width: 12, height: 12))
-            tinted.lockFocus()
-            symbol.draw(in: NSRect(x: 0, y: 0, width: 12, height: 12))
-            NSColor.white.set()
-            NSRect(x: 0, y: 0, width: 12, height: 12).fill(using: .sourceAtop)
-            tinted.unlockFocus()
-            tinted.draw(in: NSRect(x: 3, y: 3, width: 12, height: 12))
+            let fallback = symbol.copy() as! NSImage
+            fallback.size = size
+            fallback.isTemplate = true
+            return fallback
         }
-
-        image.unlockFocus()
-        image.isTemplate = false
-        return image
+        return NSImage(size: size)
     }
 
     private func updateStatusBarIcon() {

@@ -14,7 +14,7 @@ init_config() {
         cat > "$CONFIG_FILE" <<EOF
 {
   "gateway_ipv4": "192.168.30.153",
-  "gateway_ipv6": "",
+  "gateway_ipv6": "fe80::20c:29ff:fe2b:cd7d",
   "ssid": "",
   "auto_enable": true,
   "profiles": []
