@@ -48,6 +48,7 @@ namespace YuanxinGateway
                         await ConnectedNetworkUsesShorterDebounceAndShowsWaitingStatus();
                         RouteRepairRestoresMissingIpv6AndIpv4Dns();
                         await TrayIconReflectsActiveStateAndQuickToggleWorks();
+                        VectorButtonIconsRenderWithoutSymbolFont();
                         Console.WriteLine("PASS: all gateway regression tests");
                     }
                     catch (Exception ex)
@@ -824,6 +825,39 @@ function Register-DnsClient {[CmdletBinding()]param()}
                 Assert(toggleItem.Text == "启用旁路由", "Restored tray toggle label did not reset.");
             }
             Console.WriteLine("PASS: tray icon switches between gray/color and quick toggle tracks state");
+        }
+
+        private static void VectorButtonIconsRenderWithoutSymbolFont()
+        {
+            using (MainForm form = CreateForm(new FakeOperations(), msg => { }))
+            {
+                Assert(Get<Button>(form, "powerButton").Text == string.Empty,
+                    "Power button should use vector Paint instead of symbol font text.");
+                Assert(Get<Button>(form, "settingsButton").Text == string.Empty,
+                    "Settings button should use vector Paint instead of symbol font text.");
+            }
+
+            using (System.Drawing.Bitmap powerBmp = new System.Drawing.Bitmap(180, 180))
+            using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(powerBmp))
+            {
+                g.Clear(System.Drawing.Color.Transparent);
+                MainForm.DrawPowerButtonIcon(g, new System.Drawing.Rectangle(0, 0, 180, 180), System.Drawing.Color.White);
+                Assert(powerBmp.GetPixel(90, 50).A > 0, "Power button vertical stem was not rendered.");
+                Assert(powerBmp.GetPixel(90, 132).A > 0, "Power button bottom arc was not rendered.");
+                Assert(powerBmp.GetPixel(90, 95).A == 0, "Power button center should remain transparent.");
+            }
+
+            using (System.Drawing.Bitmap gearBmp = new System.Drawing.Bitmap(40, 36))
+            using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(gearBmp))
+            {
+                g.Clear(System.Drawing.Color.Transparent);
+                MainForm.DrawSettingsGearIcon(g, new System.Drawing.Rectangle(0, 0, 40, 36), System.Drawing.Color.White);
+                Assert(gearBmp.GetPixel(29, 18).A > 0, "Settings gear tooth was not rendered.");
+                Assert(gearBmp.GetPixel(20, 11).A > 0, "Settings gear ring was not rendered.");
+                Assert(gearBmp.GetPixel(20, 18).A == 0, "Settings gear center hole should remain transparent.");
+            }
+
+            Console.WriteLine("PASS: vector power and settings icons render cleanly without symbol fonts");
         }
 
         private sealed class FakeOperations : IGatewayOperations

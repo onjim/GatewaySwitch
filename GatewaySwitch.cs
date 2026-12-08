@@ -208,12 +208,13 @@ namespace YuanxinGateway
             settingsButton = new Button();
             settingsButton.FlatStyle = FlatStyle.Flat;
             settingsButton.FlatAppearance.BorderSize = 0;
-            settingsButton.Font = new Font("Segoe UI Symbol", 16F);
-            settingsButton.Text = "⚙";
+            settingsButton.Text = string.Empty;
             settingsButton.ForeColor = mutedTextColor;
             settingsButton.Location = new Point(370, 24);
             settingsButton.Size = new Size(40, 36);
+            settingsButton.UseVisualStyleBackColor = false;
             settingsButton.Cursor = Cursors.Hand;
+            settingsButton.Paint += SettingsButton_Paint;
             settingsButton.Click += SettingsButton_Click;
 
             helperLabel = new Label();
@@ -228,12 +229,12 @@ namespace YuanxinGateway
             powerButton = new Button();
             powerButton.FlatStyle = FlatStyle.Flat;
             powerButton.FlatAppearance.BorderSize = 0;
-            powerButton.Font = new Font("Segoe UI Symbol", 54F, FontStyle.Regular);
             powerButton.Location = new Point(130, 122);
             powerButton.Size = new Size(180, 180);
-            powerButton.Text = "⏻";
+            powerButton.Text = string.Empty;
             powerButton.UseVisualStyleBackColor = false;
             powerButton.Cursor = Cursors.Hand;
+            powerButton.Paint += PowerButton_Paint;
             powerButton.Click += PowerButton_Click;
             powerButton.SizeChanged += (sender, args) => ApplyCircleRegion(powerButton);
             ApplyCircleRegion(powerButton);
@@ -407,7 +408,6 @@ namespace YuanxinGateway
             titleLabel.Location = ScalePoint(28, 22);
             titleLabel.Size = ScaleSize(270, 40);
 
-            settingsButton.Font = UiFont(22F, FontStyle.Regular, "Segoe UI Symbol");
             settingsButton.Location = ScalePoint(370, 24);
             settingsButton.Size = ScaleSize(40, 36);
 
@@ -415,7 +415,6 @@ namespace YuanxinGateway
             helperLabel.Location = ScalePoint(30, 60);
             helperLabel.Size = ScaleSize(210, 22);
 
-            powerButton.Font = UiFont(72F, FontStyle.Regular, "Segoe UI Symbol");
             powerButton.Location = ScalePoint(130, 122);
             powerButton.Size = ScaleSize(180, 180);
 
@@ -462,6 +461,8 @@ namespace YuanxinGateway
             }
             ResumeLayout(false);
             ReapplyControlRegions();
+            settingsButton.Invalidate();
+            powerButton.Invalidate();
             Invalidate();
         }
 
@@ -1259,6 +1260,86 @@ namespace YuanxinGateway
             using (GraphicsPath path = RoundedPath(new Rectangle(0, 0, cardPanel.Width - 1, cardPanel.Height - 1), ScaleInt(22)))
             {
                 e.Graphics.DrawPath(border, path);
+            }
+        }
+
+        private void PowerButton_Paint(object sender, PaintEventArgs e)
+        {
+            Color iconColor = Color.FromArgb(powerButton.Enabled ? 255 : 145, powerButton.ForeColor);
+            DrawPowerButtonIcon(e.Graphics, powerButton.ClientRectangle, iconColor);
+        }
+
+        private void SettingsButton_Paint(object sender, PaintEventArgs e)
+        {
+            Color iconColor = Color.FromArgb(settingsButton.Enabled ? 255 : 120, settingsButton.ForeColor);
+            DrawSettingsGearIcon(e.Graphics, settingsButton.ClientRectangle, iconColor);
+        }
+
+        internal static void DrawPowerButtonIcon(Graphics g, Rectangle bounds, Color color)
+        {
+            if (g == null || bounds.Width <= 4 || bounds.Height <= 4) return;
+            SmoothingMode prevSmoothing = g.SmoothingMode;
+            PixelOffsetMode prevOffset = g.PixelOffsetMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            try
+            {
+                float d = Math.Min(bounds.Width, bounds.Height);
+                float cx = bounds.X + bounds.Width / 2f;
+                float cy = bounds.Y + bounds.Height / 2f + d * 0.015f;
+                float radius = d * 0.215f;
+                float stroke = Math.Max(2f, d * 0.042f);
+
+                using (Pen pen = new Pen(color, stroke) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                {
+                    g.DrawArc(pen, cx - radius, cy - radius, radius * 2f, radius * 2f, -48f, 276f);
+                    g.DrawLine(pen, cx, cy - radius * 1.18f, cx, cy - radius * 0.05f);
+                }
+            }
+            finally
+            {
+                g.SmoothingMode = prevSmoothing;
+                g.PixelOffsetMode = prevOffset;
+            }
+        }
+
+        internal static void DrawSettingsGearIcon(Graphics g, Rectangle bounds, Color color)
+        {
+            if (g == null || bounds.Width <= 4 || bounds.Height <= 4) return;
+            SmoothingMode prevSmoothing = g.SmoothingMode;
+            PixelOffsetMode prevOffset = g.PixelOffsetMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            try
+            {
+                float s = Math.Min(bounds.Width, bounds.Height);
+                float cx = bounds.X + bounds.Width / 2f;
+                float cy = bounds.Y + bounds.Height / 2f;
+                float rMid = s * 0.185f;
+                float ringStroke = Math.Max(1.8f, s * 0.082f);
+                float toothStart = rMid + ringStroke * 0.25f;
+                float rOuter = s * 0.305f;
+                float toothStroke = Math.Max(1.8f, s * 0.088f);
+
+                using (Pen ringPen = new Pen(color, ringStroke))
+                using (Pen toothPen = new Pen(color, toothStroke) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                {
+                    g.DrawEllipse(ringPen, cx - rMid, cy - rMid, rMid * 2f, rMid * 2f);
+                    for (int i = 0; i < 8; i++)
+                    {
+                        double angle = i * Math.PI / 4.0;
+                        float cos = (float)Math.Cos(angle);
+                        float sin = (float)Math.Sin(angle);
+                        g.DrawLine(toothPen,
+                            cx + cos * toothStart, cy + sin * toothStart,
+                            cx + cos * rOuter, cy + sin * rOuter);
+                    }
+                }
+            }
+            finally
+            {
+                g.SmoothingMode = prevSmoothing;
+                g.PixelOffsetMode = prevOffset;
             }
         }
 
